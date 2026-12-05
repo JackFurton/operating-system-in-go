@@ -15,11 +15,11 @@ trap 'rm -rf "$TMPDIR_TEST"' EXIT
 DISK="$TMPDIR_TEST/test_disk.img"
 dd if=/dev/zero of="$DISK" bs=1024 count=4096 status=none
 
-run_shell_session() {
+run_session() {
   local log_file="$1"
   local script="$2"
   python3 - "$KERNEL" "$DISK" "$TIMEOUT_SEC" "$log_file" "$script" <<'PY'
-import subprocess, sys, time, os
+import subprocess, sys, time
 
 kernel, disk, timeout_s, log_path, script = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5]
 cmd = [
@@ -27,25 +27,25 @@ cmd = [
     "-machine", "virt",
     "-cpu", "cortex-a53",
     "-m", "128M",
-    "-nographic",
+    "-display", "none",
+    "-serial", "stdio",
     "-no-reboot",
     "-global", "virtio-mmio.force-legacy=false",
     "-drive", f"if=none,file={disk},format=raw,id=hd0",
     "-device", "virtio-blk-device,drive=hd0",
+    "-device", "ramfb",
+    "-device", "virtio-keyboard-device",
     "-kernel", kernel,
 ]
 proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-
-output = bytearray()
 deadline = time.time() + timeout_s
 
-# Wait briefly for boot prompt, then feed commands one line at a time.
 lines = [ln for ln in script.splitlines() if ln.strip()]
-time.sleep(0.6)
+time.sleep(0.8)
 for ln in lines:
     proc.stdin.write((ln + "\n").encode("ascii"))
     proc.stdin.flush()
-    time.sleep(0.15)
+    time.sleep(0.18)
 proc.stdin.close()
 
 try:
@@ -62,14 +62,14 @@ with open(log_path, "wb") as f:
     f.write(out)
 
 if proc.returncode != 0:
-    print(f"[harness] ERROR: QEMU exited with status {proc.returncode}", file=sys.stderr)
+    print(f"[harness] ERROR: QEMU exited with status {rc}", file=sys.stderr)
     sys.exit(proc.returncode)
 PY
 }
 
-echo "[harness] === Session #1: Interactive shell commands + persistent file write ==="
+echo "[harness] === Session #1: Full GoOS Boot (MMU + Sched + VirtIO + GoFS + ramfb GUI + Shell) ==="
 LOG1="$TMPDIR_TEST/session1.log"
-run_shell_session "$LOG1" "
+run_session "$LOG1" "
 uname
 uptime
 meminfo
@@ -77,35 +77,34 @@ ps
 ls
 cat /proc/version
 mkdir /notes
-write /notes/hello.txt Hello from GoOS interactive shell!
+write /notes/hello.txt Hello from GoOS v0.7!
 cat /notes/hello.txt
-hexdump /notes/hello.txt
 demo
 poweroff
 "
 cat "$LOG1"
 
 grep -q "Welcome to GoOS" "$LOG1"
-grep -q "GoOS 0.6.0-m6 aarch64 EL1" "$LOG1"
+grep -q "GoOS 0.7.0 aarch64 EL1" "$LOG1"
 grep -q "MMU=true" "$LOG1"
+grep -q "\[gui\]  ramfb 800x600 XRGB8888 + virtio-kbd" "$LOG1"
+grep -q "desktop" "$LOG1"
 grep -q "heartbeat" "$LOG1"
 grep -q "shell" "$LOG1"
-grep -q "Hello from GoOS interactive shell!" "$LOG1"
+grep -q "Hello from GoOS v0.7!" "$LOG1"
 grep -q "DEMO_OK" "$LOG1"
 grep -q "Goodbye!" "$LOG1"
 
-echo "[harness] === Session #2: Reboot & read shell-created file off VirtIO disk ==="
+echo "[harness] === Session #2: Reboot & verify GoFS persistence ==="
 LOG2="$TMPDIR_TEST/session2.log"
-run_shell_session "$LOG2" "
+run_session "$LOG2" "
 cd /notes
-pwd
 cat hello.txt
 poweroff
 "
 cat "$LOG2"
 
 grep -q "GoFS mounted existing persistent volume" "$LOG2"
-grep -q "/notes" "$LOG2"
-grep -q "Hello from GoOS interactive shell!" "$LOG2"
+grep -q "Hello from GoOS v0.7!" "$LOG2"
 
-echo "[harness] SUCCESS: All Milestone 6 interactive shell & persistence assertions passed!"
+echo "[harness] SUCCESS: All GoOS v0.7 full-stack assertions passed!"

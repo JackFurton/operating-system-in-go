@@ -3,9 +3,11 @@ package main
 import (
 	"unsafe"
 
+	"github.com/JackFurton/operating-system-in-go/pkg/fb"
 	"github.com/JackFurton/operating-system-in-go/pkg/fs/gofs"
 	"github.com/JackFurton/operating-system-in-go/pkg/fs/procfs"
 	"github.com/JackFurton/operating-system-in-go/pkg/gic"
+	"github.com/JackFurton/operating-system-in-go/pkg/gui"
 	"github.com/JackFurton/operating-system-in-go/pkg/kfmt"
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
@@ -20,7 +22,7 @@ import (
 
 const (
 	osName    = "GoOS"
-	osVersion = "0.6.0-m6"
+	osVersion = "0.7.0"
 )
 
 func main() {
@@ -100,11 +102,30 @@ func main() {
 		}
 	})
 
-	// M6: Launch interactive shell as a scheduled kernel task!
+	// M6 + M7: Interactive shell + Graphical ramfb Desktop & VirtIO Keyboard.
 	sh := shell.New(osVersion)
+
+	if framebuf, ok := fb.Init(fb.DefaultWidth, fb.DefaultHeight); ok {
+		kbd, hasKbd := virtio.InitKeyboard()
+		desktop := gui.New(framebuf, kbd, osVersion)
+		desktop.RenderFrame()
+		hash, lit := framebuf.Checksum()
+		if hasKbd {
+			kfmt.Printf("[gui]  ramfb %dx%d XRGB8888 + virtio-kbd (slot=%d) | fbHash=%p lit=%d\n",
+				framebuf.Width, framebuf.Height, kbd.Slot(), hash, lit)
+		} else {
+			kfmt.Printf("[gui]  ramfb %dx%d XRGB8888 (serial input) | fbHash=%p lit=%d\n",
+				framebuf.Width, framebuf.Height, hash, lit)
+		}
+		sh.GUILauncher = desktop.RunInteractiveSerial
+		sched.Spawn("desktop", desktop.RunDaemon)
+	} else {
+		kfmt.Println("[gui]  No ramfb device detected (headless serial mode)")
+	}
+
 	sched.Spawn("shell", sh.Run)
 
-	// Boot task sleeps cleanly while shell & daemons own the system.
+	// Boot task sleeps cleanly while shell, desktop, and daemons run.
 	for {
 		sched.SleepMs(1000)
 	}
