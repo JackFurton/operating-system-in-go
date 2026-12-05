@@ -16,13 +16,15 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 	"github.com/JackFurton/operating-system-in-go/pkg/trap"
 	"github.com/JackFurton/operating-system-in-go/pkg/uart"
+	"github.com/JackFurton/operating-system-in-go/pkg/user"
+	"github.com/JackFurton/operating-system-in-go/pkg/userbin"
 	"github.com/JackFurton/operating-system-in-go/pkg/vfs"
 	"github.com/JackFurton/operating-system-in-go/pkg/virtio"
 )
 
 const (
 	osName    = "GoOS"
-	osVersion = "0.7.0"
+	osVersion = "0.8.0"
 )
 
 func main() {
@@ -94,6 +96,11 @@ func main() {
 	} else {
 		kfmt.Println("[fs]   GoFS mounted existing persistent volume at /")
 	}
+
+	// M8: EL0 userspace syscall handler & bundled ELF64 binaries in /bin.
+	user.Init()
+	userbin.Install()
+	kfmt.Println("[user] EL0 userspace & ELF64 loader ready (/bin/hello, /bin/fib, /bin/fault)")
 
 	// Background heartbeat daemon so `ps` shows live multi-tasking activity.
 	sched.Spawn("heartbeat", func() {

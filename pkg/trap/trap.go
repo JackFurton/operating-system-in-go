@@ -27,9 +27,10 @@ func setVBAR(addr uintptr)
 const maxIRQHandlers = 128
 
 var (
-	irqHandlers [maxIRQHandlers]func()
-	irqCount    uint64
-	postIRQHook func()
+	irqHandlers      [maxIRQHandlers]func()
+	irqCount         uint64
+	postIRQHook      func()
+	lowerSyncHandler func(frame *TrapFrame, esr uint64, far uint64)
 )
 
 // Init installs the EL1 exception vector table into VBAR_EL1.
@@ -48,6 +49,25 @@ func RegisterIRQ(irq uint32, fn func()) {
 // preemptive scheduler in Milestone 4 to switch tasks safely after EOI).
 func SetPostIRQHook(fn func()) {
 	postIRQHook = fn
+}
+
+// SetLowerSyncHandler registers the EL0 synchronous trap handler (SVC syscalls and EL0 faults).
+func SetLowerSyncHandler(fn func(frame *TrapFrame, esr uint64, far uint64)) {
+	lowerSyncHandler = fn
+}
+
+// DecodeEC returns a readable label for an AArch64 ESR_EL1 Exception Class.
+func DecodeEC(ec uint64) string {
+	return decodeEC(ec)
+}
+
+//export goosHandleLowerSync
+func goosHandleLowerSync(frame *TrapFrame, esr uint64, far uint64) {
+	if lowerSyncHandler != nil {
+		lowerSyncHandler(frame, esr, far)
+		return
+	}
+	goosHandleSync(frame, esr, far)
 }
 
 // TotalIRQs returns the number of hardware IRQs handled since boot.

@@ -5,6 +5,7 @@ LLD_BIN  := /opt/homebrew/opt/lld/bin
 export PATH := $(LLD_BIN):$(LLVM_BIN):$(PATH)
 
 CLANG  := $(LLVM_BIN)/clang
+LD     := $(LLD_BIN)/ld.lld
 TINYGO := tinygo
 QEMU   := qemu-system-aarch64
 
@@ -14,6 +15,9 @@ DISK_IMG   := $(BUILD_DIR)/disk.img
 
 ASM_SRCS := $(wildcard kernel/arch/aarch64/*.S)
 ASM_OBJS := $(patsubst kernel/arch/aarch64/%.S,$(BUILD_DIR)/arch/%.o,$(ASM_SRCS))
+
+USER_PROGS := hello fib fault
+USER_ELFS  := $(patsubst %,pkg/userbin/bin/%.elf,$(USER_PROGS))
 
 TARGET_JSON := targets/aarch64-virt.json
 
@@ -38,13 +42,18 @@ $(BUILD_DIR)/arch/%.o: kernel/arch/aarch64/%.S
 	@mkdir -p $(dir $@)
 	$(CLANG) --target=aarch64-unknown-none -mcpu=cortex-a53 -c $< -o $@
 
+pkg/userbin/bin/%.elf: user/%.c user/lib.h user/user.ld
+	@mkdir -p $(dir $@) $(BUILD_DIR)/user
+	$(CLANG) --target=aarch64-unknown-none -mcpu=cortex-a53 -O2 -ffreestanding -nostdlib -fno-pie -fno-stack-protector -c $< -o $(BUILD_DIR)/user/$*.o
+	$(LD) -T user/user.ld -z max-page-size=4096 --gc-sections -nostdlib $(BUILD_DIR)/user/$*.o -o $@
+
 $(DISK_IMG):
 	@mkdir -p $(BUILD_DIR)
 	dd if=/dev/zero of=$(DISK_IMG) bs=1024 count=4096 status=none
 
 disk: $(DISK_IMG)
 
-build: $(ASM_OBJS)
+build: $(ASM_OBJS) $(USER_ELFS)
 	@mkdir -p $(BUILD_DIR)
 	$(TINYGO) build -target=$(TARGET_JSON) -o $(KERNEL_ELF) ./kernel
 

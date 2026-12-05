@@ -15,6 +15,9 @@ func flushTLB()
 //export readSCTLR
 func readSCTLR() uint64
 
+//export flushICache
+func flushICache()
+
 const (
 	// Descriptor types (bits [1:0]).
 	descInvalid uint64 = 0b00
@@ -26,7 +29,9 @@ const (
 	attrAF       uint64 = 1 << 10 // Access Flag (must be 1)
 	attrSHInner  uint64 = 3 << 8  // Inner Shareable
 	attrAPEL1RW  uint64 = 0 << 6  // EL1 Read/Write, EL0 No Access
+	attrAPUserRW uint64 = 1 << 6  // EL1 Read/Write, EL0 Read/Write
 	attrAPEL1RO  uint64 = 2 << 6  // EL1 Read-Only, EL0 No Access
+	attrAPUserRO uint64 = 3 << 6  // EL1 Read-Only, EL0 Read-Only
 	attrPXN      uint64 = 1 << 53 // Privileged Execute Never
 	attrUXN      uint64 = 1 << 54 // Unprivileged Execute Never
 
@@ -54,6 +59,8 @@ const (
 	FlagsNormalRW   uint64 = attrAF | attrSHInner | attrAPEL1RW | mairIdxNormalWB | attrPXN | attrUXN
 	FlagsNormalRO   uint64 = attrAF | attrSHInner | attrAPEL1RO | mairIdxNormalWB | attrPXN | attrUXN
 	FlagsNormalNCRW uint64 = attrAF | attrSHInner | attrAPEL1RW | mairIdxNormalNC | attrPXN | attrUXN
+	FlagsUserRX     uint64 = attrAF | attrSHInner | attrAPUserRW | mairIdxNormalWB | attrPXN
+	FlagsUserRW     uint64 = attrAF | attrSHInner | attrAPUserRW | mairIdxNormalWB | attrPXN | attrUXN
 
 	blockSize2M uintptr = 2 * 1024 * 1024
 )
@@ -174,6 +181,35 @@ func MapPage4K(va, pa uintptr, flags uint64) bool {
 		flushTLB()
 	}
 	return true
+}
+
+// UnmapPage4K clears a 4 KiB L3 page mapping and flushes the TLB.
+func UnmapPage4K(va uintptr) {
+	if l1TableAddr == 0 {
+		return
+	}
+	l1Idx := (va >> 30) & 0x1FF
+	l2Idx := (va >> 21) & 0x1FF
+	l3Idx := (va >> 12) & 0x1FF
+
+	l1 := (*pageTable)(unsafe.Pointer(l1TableAddr))
+	if l1[l1Idx]&0x3 != descTable {
+		return
+	}
+	l2 := (*pageTable)(unsafe.Pointer(uintptr(l1[l1Idx] & 0x0000FFFFFFFFF000)))
+	if l2[l2Idx]&0x3 != descTable {
+		return
+	}
+	l3 := (*pageTable)(unsafe.Pointer(uintptr(l2[l2Idx] & 0x0000FFFFFFFFF000)))
+	l3[l3Idx] = descInvalid
+	if mmuActive {
+		flushTLB()
+	}
+}
+
+// SyncICache invalidates instruction cache lines after writing newly loaded code.
+func SyncICache() {
+	flushICache()
 }
 
 // Translate walks the active page tables in software to resolve va -> pa.

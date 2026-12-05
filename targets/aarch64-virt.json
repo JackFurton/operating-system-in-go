@@ -29,7 +29,8 @@
     "build/arch/boot.o",
     "build/arch/cpu.o",
     "build/arch/vectors.o",
-    "build/arch/context.o"
+    "build/arch/context.o",
+    "build/arch/user.o"
   ],
   "extra-files": [
     "src/runtime/asm_arm64.S"

@@ -12,6 +12,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 	"github.com/JackFurton/operating-system-in-go/pkg/trap"
 	"github.com/JackFurton/operating-system-in-go/pkg/uart"
+	"github.com/JackFurton/operating-system-in-go/pkg/user"
 	"github.com/JackFurton/operating-system-in-go/pkg/vfs"
 )
 
@@ -210,6 +211,8 @@ func (s *Shell) Execute(line string) {
 		s.cmdSpawn(args[1:])
 	case "demo":
 		s.cmdDemo()
+	case "exec":
+		s.cmdExec(args[1:])
 	case "clear":
 		kfmt.Print("\x1b[2J\x1b[H")
 	case "gui":
@@ -254,6 +257,7 @@ func (s *Shell) cmdHelp() {
 	kfmt.Println("    ps                    List scheduled kernel tasks")
 	kfmt.Println("    spawn [name]          Spawn a background demo worker task")
 	kfmt.Println("    demo                  Run live multitasking, IPC & MMU showcase")
+	kfmt.Println("    exec <bin>            Load and run an ELF64 binary in EL0 userspace")
 	kfmt.Println("    gui                   Launch graphical framebuffer desktop")
 	kfmt.Println("    clear                 Clear terminal screen")
 	kfmt.Println("    reboot / poweroff     Reset or shut down VM via ARM PSCI")
@@ -508,6 +512,32 @@ func (s *Shell) cmdDemo() {
 	if res == 385 {
 		kfmt.Printf("%s[demo] DEMO_OK%s\n", ansiGreen, ansiReset)
 	}
+}
+
+func (s *Shell) cmdExec(args []string) {
+	if len(args) == 0 {
+		kfmt.Println("usage: exec </bin/hello | /bin/fib | /bin/fault>")
+		return
+	}
+	target := args[0]
+	if target[0] != '/' {
+		if _, err := vfs.Stat(s.resolvePath(target)); err == nil {
+			target = s.resolvePath(target)
+		} else {
+			target = "/bin/" + target
+		}
+	}
+	elfData, err := vfs.ReadFile(target)
+	if err != nil {
+		kfmt.Printf("exec: %s: %s\n", target, err.Error())
+		return
+	}
+	code, err := user.ExecELF(elfData)
+	if err != nil {
+		kfmt.Printf("exec: %s: %s\n", target, err.Error())
+		return
+	}
+	kfmt.Printf("[exec] %s exited with status %d\n", target, code)
 }
 
 func splitFields(s string) []string {
