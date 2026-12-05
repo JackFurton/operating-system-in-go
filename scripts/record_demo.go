@@ -297,12 +297,15 @@ func main() {
 	cmd := exec.Command("qemu-system-aarch64",
 		"-machine", "virt",
 		"-cpu", "cortex-a53",
+		"-smp", "4",
 		"-m", "128M",
 		"-no-reboot",
 		"-display", "none",
 		"-global", "virtio-mmio.force-legacy=false",
 		"-drive", fmt.Sprintf("if=none,file=%s,format=raw,id=hd0", disk),
 		"-device", "virtio-blk-device,drive=hd0",
+		"-netdev", "user,id=net0",
+		"-device", "virtio-net-device,netdev=net0",
 		"-device", "ramfb",
 		"-device", "virtio-keyboard-device",
 		"-serial", "stdio",
@@ -354,30 +357,46 @@ func main() {
 	// Wait for initial boot & first desktop frames.
 	time.Sleep(1100 * time.Millisecond)
 
-	// Scene 1: Overview desktop while running shell commands (`spawn worker`, `mkdir /notes`, `demo`).
-	fmt.Println("[demo-gif] Recording Scene 1: Overview desktop + live shell commands...")
+	// Scene 1: Overview desktop (4 SMP cores C0..C3) + live shell commands.
+	fmt.Println("[demo-gif] Recording Scene 1: Overview desktop (4-core SMP)...")
 	for i := 0; i < 4; i++ {
 		capture(18)
 		time.Sleep(160 * time.Millisecond)
 	}
 	sendShell("spawn worker")
 	sendShell("mkdir /notes")
-	sendShell("write /notes/hello.txt Hello from GoOS!")
 	for i := 0; i < 6; i++ {
 		capture(18)
-		time.Sleep(180 * time.Millisecond)
-	}
-	sendShell("demo")
-	for i := 0; i < 5; i++ {
-		capture(18)
-		time.Sleep(180 * time.Millisecond)
+		time.Sleep(170 * time.Millisecond)
 	}
 
-	// Scene 2: Playable Snake driven via real VirtIO keyboard QMP events!
-	fmt.Println("[demo-gif] Recording Scene 2: Snake game (VirtIO keyboard input)...")
+	// Scene 2: Built-in GUI Terminal running SMP bench, EL0 ELF, and GoScript live!
+	fmt.Println("[demo-gif] Recording Scene 2: Built-in GUI Terminal (5:Term)...")
+	_ = qmp.sendKey("5")
+	time.Sleep(180 * time.Millisecond)
+	capture(35)
+	sendShell("cores bench")
+	time.Sleep(240 * time.Millisecond)
+	capture(65)
+	sendShell("exec /bin/hello")
+	time.Sleep(260 * time.Millisecond)
+	capture(65)
+	sendShell("exec /bin/fault")
+	time.Sleep(260 * time.Millisecond)
+	capture(70)
+	sendShell("run /scripts/demo.gs")
+	time.Sleep(260 * time.Millisecond)
+	capture(85)
+
+	// Leave Terminal view via Esc before switching to Snake.
+	_ = qmp.sendKey("esc")
+	time.Sleep(150 * time.Millisecond)
+
+	// Scene 3: Playable Snake driven via real VirtIO keyboard QMP events!
+	fmt.Println("[demo-gif] Recording Scene 3: Snake game (VirtIO keyboard input)...")
 	_ = qmp.sendKey("2")
 	time.Sleep(160 * time.Millisecond)
-	snakeMoves := []string{"", "", "s", "", "", "d", "", "", "w", "", "", "a", "", "", "s", "", "", "d", "", ""}
+	snakeMoves := []string{"", "", "s", "", "", "d", "", "", "w", "", "", "a", "", "", "s", "", "", "d"}
 	for _, mv := range snakeMoves {
 		if mv != "" {
 			_ = qmp.sendKey(mv)
@@ -386,36 +405,36 @@ func main() {
 		capture(14)
 	}
 
-	// Scene 3: Full-screen Conway's Game of Life (Gosper Glider Gun -> Randomize).
-	fmt.Println("[demo-gif] Recording Scene 3: Conway's Game of Life...")
+	// Scene 4: Full-screen Conway's Game of Life (Gosper Glider Gun -> Randomize).
+	fmt.Println("[demo-gif] Recording Scene 4: Conway's Game of Life...")
 	_ = qmp.sendKey("3")
-	time.Sleep(150 * time.Millisecond)
-	for i := 0; i < 10; i++ {
-		capture(14)
-		time.Sleep(150 * time.Millisecond)
-	}
-	_ = qmp.sendKey("spc")
 	time.Sleep(150 * time.Millisecond)
 	for i := 0; i < 8; i++ {
 		capture(14)
 		time.Sleep(150 * time.Millisecond)
 	}
+	_ = qmp.sendKey("spc")
+	time.Sleep(150 * time.Millisecond)
+	for i := 0; i < 6; i++ {
+		capture(14)
+		time.Sleep(150 * time.Millisecond)
+	}
 
-	// Scene 4: GoFS & /proc File Explorer cycling across all 4 tabs.
-	fmt.Println("[demo-gif] Recording Scene 4: GoFS & /proc File Explorer...")
+	// Scene 5: GoFS & /proc File Explorer.
+	fmt.Println("[demo-gif] Recording Scene 5: GoFS & /proc File Explorer...")
 	_ = qmp.sendKey("4")
 	time.Sleep(160 * time.Millisecond)
-	capture(75)
-	for i := 0; i < 3; i++ {
-		_ = qmp.sendKey("spc")
-		time.Sleep(180 * time.Millisecond)
-		capture(75)
-	}
+	capture(70)
+	_ = qmp.sendKey("spc")
+	time.Sleep(180 * time.Millisecond)
+	_ = qmp.sendKey("spc")
+	time.Sleep(180 * time.Millisecond)
+	capture(70)
 
 	// Return to Overview for a clean loop back to frame 0!
 	_ = qmp.sendKey("1")
 	time.Sleep(180 * time.Millisecond)
-	capture(50)
+	capture(45)
 
 	qmp.close()
 	_ = cmd.Wait()

@@ -10,6 +10,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/net"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
+	"github.com/JackFurton/operating-system-in-go/pkg/script"
 	"github.com/JackFurton/operating-system-in-go/pkg/smp"
 	"github.com/JackFurton/operating-system-in-go/pkg/term"
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
@@ -225,6 +226,12 @@ func (s *Shell) Execute(line string) {
 		s.cmdPing(args[1:])
 	case "cores":
 		s.cmdCores(args[1:])
+	case "edit":
+		s.cmdEdit(args[1:])
+	case "run":
+		s.cmdRun(args[1:])
+	case "calc":
+		s.cmdCalc(args[1:])
 	case "clear":
 		kfmt.Print("\x1b[2J\x1b[H")
 	case "gui":
@@ -285,6 +292,9 @@ func (s *Shell) cmdHelp() {
 	kfmt.Println("    rm <path>             Remove a file or empty directory")
 	kfmt.Println("    stat <path>           Display file metadata")
 	kfmt.Println("    hexdump <file>        Display hex + ASCII dump of a file")
+	kfmt.Println("    edit <file>           Interactive line editor (:p, :d, :w, :wq, :q)")
+	kfmt.Println("    run <script.gs>       Run a GoScript file (try: run /scripts/demo.gs)")
+	kfmt.Println("    calc <expr>           Evaluate an arithmetic expression")
 	kfmt.Println("    echo <text...>        Print arguments to console")
 }
 
@@ -653,6 +663,44 @@ func (s *Shell) cmdCores(args []string) {
 		kfmt.Printf("%-4d %-8s %-4s %p %-6u %u\n",
 			i, st, mmu, snap[i].MIDR, snap[i].JobsDone, snap[i].LastPrimes)
 	}
+}
+
+func (s *Shell) cmdRun(args []string) {
+	if len(args) == 0 {
+		kfmt.Println("usage: run <script.gs> (try: run /scripts/demo.gs)")
+		return
+	}
+	p := s.resolvePath(args[0])
+	data, err := vfs.ReadFile(p)
+	if err != nil {
+		kfmt.Printf("run: %s: %s\n", p, err.Error())
+		return
+	}
+	eng := script.New()
+	if err := eng.Run(string(data)); err != nil {
+		kfmt.Printf("%srun: %s: %s%s\n", ansiRed, p, err.Error(), ansiReset)
+	}
+}
+
+func (s *Shell) cmdCalc(args []string) {
+	if len(args) == 0 {
+		kfmt.Println("usage: calc <expression> (example: calc (10 + 5) * 3 - 7)")
+		return
+	}
+	expr := ""
+	for i, a := range args {
+		if i > 0 {
+			expr += " "
+		}
+		expr += a
+	}
+	eng := script.New()
+	val, err := eng.Eval(expr)
+	if err != nil {
+		kfmt.Printf("%scalc: %s%s\n", ansiRed, err.Error(), ansiReset)
+		return
+	}
+	kfmt.Printf("%d\n", val)
 }
 
 func splitFields(s string) []string {

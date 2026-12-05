@@ -106,8 +106,15 @@ ping 10.0.2.2
 exec /bin/hello
 exec /bin/fib
 exec /bin/fault
+calc (10 + 5) * 3 - 7
+run /scripts/demo.gs
+edit /scripts/custom.gs
+let x = 21
+print \"custom =\", x * 2
+:wq
+run /scripts/custom.gs
 mkdir /notes
-write /notes/hello.txt Hello from GoOS v0.11!
+write /notes/hello.txt Hello from GoOS v1.0!
 cat /notes/hello.txt
 demo
 poweroff
@@ -115,17 +122,20 @@ poweroff
 cat "$LOG1"
 
 grep -q "Welcome to GoOS" "$LOG1"
-grep -q "GoOS 0.11.0 aarch64 EL1" "$LOG1"
+grep -q "GoOS 1.0.0 aarch64 EL1" "$LOG1"
 grep -q "\[smp\]  4/4 Cortex-A53 cores online" "$LOG1"
 grep -q "\[smp\] Parallel primes < 100000 across 4 cores: count=9592" "$LOG1"
 grep -q "\[net\]  virtio-net" "$LOG1"
 grep -q "64 bytes from 10.0.2.2: icmp_seq=1" "$LOG1"
-grep -q '\[host-http\] GET /api/status -> HTTP 200: {"os":"GoOS","version":"0.11.0"' "$LOG1"
-grep -q '\[host-http\] GET /proc/version -> HTTP 200: GoOS 0.11.0' "$LOG1"
+grep -q '\[host-http\] GET /api/status -> HTTP 200: {"os":"GoOS","version":"1.0.0"' "$LOG1"
+grep -q '\[host-http\] GET /proc/version -> HTTP 200: GoOS 1.0.0' "$LOG1"
 grep -q "\[el0:/bin/hello\] Hello from unprivileged EL0 userspace!" "$LOG1"
 grep -q "0 1 1 2 3 5 8 13 21 34 55 89 144 233 377 610" "$LOG1"
 grep -q "\[el0-fault\] Killed user process: EC=0x24" "$LOG1"
-grep -q "Hello from GoOS v0.11!" "$LOG1"
+grep -q "^38" "$LOG1"
+grep -q "Total sum = 88" "$LOG1"
+grep -q "custom = 42" "$LOG1"
+grep -q "Hello from GoOS v1.0!" "$LOG1"
 grep -q "DEMO_OK" "$LOG1"
 
 echo "[harness] === Session #2: Reboot & verify GoFS persistence ==="
@@ -133,11 +143,13 @@ LOG2="$TMPDIR_TEST/session2.log"
 run_session "$LOG2" "
 cd /notes
 cat hello.txt
+run /scripts/custom.gs
 poweroff
 " 0
 cat "$LOG2"
 
 grep -q "GoFS mounted existing persistent volume" "$LOG2"
-grep -q "Hello from GoOS v0.11!" "$LOG2"
+grep -q "Hello from GoOS v1.0!" "$LOG2"
+grep -q "custom = 42" "$LOG2"
 
-echo "[harness] SUCCESS: All GoOS v0.11 full-stack + SMP + HTTP assertions passed!"
+echo "[harness] SUCCESS: All GoOS v1.0.0 full-stack assertions passed!"
