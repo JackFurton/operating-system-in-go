@@ -96,3 +96,8 @@ func svcGetInfo(output *uint64, id0 uint32, handle uint32, id1 uint64) uint64 {
 	}
 	return 0
 }
+
+//export tinygo_scanstack
+func tinygoScanStack(sp uintptr) {
+	// Unused with gc=leaking; present to satisfy TinyGo's asm_arm64.S when defer/longjmp is linked.
+}
