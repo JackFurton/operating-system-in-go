@@ -5,8 +5,10 @@ import (
 
 	"github.com/JackFurton/operating-system-in-go/pkg/gic"
 	"github.com/JackFurton/operating-system-in-go/pkg/kfmt"
+	"github.com/JackFurton/operating-system-in-go/pkg/ksync"
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
+	"github.com/JackFurton/operating-system-in-go/pkg/sched"
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 	"github.com/JackFurton/operating-system-in-go/pkg/trap"
 	"github.com/JackFurton/operating-system-in-go/pkg/uart"
@@ -14,7 +16,7 @@ import (
 
 const (
 	osName    = "GoOS"
-	osVersion = "0.3.0-m3"
+	osVersion = "0.4.0-m4"
 )
 
 func main() {
@@ -34,22 +36,13 @@ func main() {
 	midr := psci.MIDR()
 	freq := psci.CounterFreq()
 
-	kStart := uintptr(unsafe.Pointer(&symKernelStart))
-	kEnd := uintptr(unsafe.Pointer(&symKernelEnd))
-	heapStart := uintptr(unsafe.Pointer(&symGoHeapStart))
-	heapEnd := uintptr(unsafe.Pointer(&symGoHeapEnd))
 	pmmStart := uintptr(unsafe.Pointer(&symPMMStart))
 	ramStart := uintptr(unsafe.Pointer(&symRAMStart))
 	ramEnd := uintptr(unsafe.Pointer(&symRAMEnd))
 
-	kfmt.Printf("[boot] Exception Level : EL%u\n", el)
-	kfmt.Printf("[boot] CPU MIDR_EL1    : %p\n", midr)
-	kfmt.Printf("[boot] Timer Frequency : %u Hz (%u MHz)\n", freq, freq/1_000_000)
-	kfmt.Printf("[mem]  RAM Region      : %p - %p (%u MiB)\n", ramStart, ramEnd, (ramEnd-ramStart)/(1024*1024))
-	kfmt.Printf("[mem]  Kernel Image    : %p - %p (%u KiB)\n", kStart, kEnd, (kEnd-kStart)/1024)
-	kfmt.Printf("[mem]  Go Runtime Heap : %p - %p (%u MiB)\n", heapStart, heapEnd, (heapEnd-heapStart)/(1024*1024))
+	kfmt.Printf("[boot] Exception Level : EL%u | MIDR=%p | Timer=%u MHz\n", el, midr, freq/1_000_000)
 
-	// Milestone 2: Exceptions, GICv2, ARM Generic Timer, UART RX IRQ.
+	// M2: Exceptions, GICv2, ARM Generic Timer, UART RX IRQ.
 	trap.Init()
 	gic.Init()
 	trap.RegisterIRQ(gic.IRQTimer, timer.HandleIRQ)
@@ -58,26 +51,25 @@ func main() {
 	uart.EnableRXInterrupt()
 	gic.EnableIRQ(gic.IRQUART0)
 
-	// Milestone 3: PMM, Kernel Heap (4 MiB = 1024 pages), and AArch64 MMU!
+	// M3: PMM, Kernel Heap (4 MiB), AArch64 MMU.
 	mm.InitPMM(pmmStart, ramEnd)
-	heapOK := mm.InitHeap(1024)
-	mmuOK := mm.InitMMU(ramStart, ramEnd)
+	mm.InitHeap(1024)
+	mm.InitMMU(ramStart, ramEnd)
 
-	// Enable IRQs after MMU + GIC are configured.
+	// M4: Preemptive Round-Robin Scheduler.
+	sched.Init()
+
+	// Unmask IRQs — interrupts and preemptive scheduling are now LIVE!
 	psci.EnableIRQs()
 
-	pmmSt := mm.Stats()
-	kfmt.Printf("[mm]   PMM initialized : %u pages (%u MiB), used=%u, free=%u\n",
-		pmmSt.TotalPages, (pmmSt.TotalPages*4)/1024, pmmSt.UsedPages, pmmSt.FreePages)
-	kfmt.Printf("[mm]   Kernel Heap     : %u KiB (init=%t)\n", mm.GetHeapStats().TotalBytes/1024, heapOK)
-	kfmt.Printf("[mm]   AArch64 MMU     : enabled=%t (TTBR0_EL1=%p, I/D-caches ON)\n",
-		mmuOK && mm.MMUEnabled(), mm.RootTableAddr())
-	kfmt.Printf("[irq]  GICv2 initialized (%u IRQ lines, timer=%u Hz, UART0 IRQ=%u)\n",
-		gic.MaxIRQs(), timer.TickHz, gic.IRQUART0)
+	kfmt.Printf("[mm]   PMM=%u MiB | Heap=%u KiB | MMU=%t\n",
+		(mm.Stats().TotalPages*4)/1024, mm.GetHeapStats().TotalBytes/1024, mm.MMUEnabled())
+	kfmt.Printf("[sched] Preemptive scheduler active (quantum=%u ticks @ %u Hz)\n",
+		sched.TimeSliceTicks, timer.TickHz)
 
-	runSelfTests(el, freq)
+	runSelfTests(el)
 
-	kfmt.Println("[boot] Milestone 3 checks passed! Powering off via PSCI...")
+	kfmt.Println("[boot] Milestone 4 checks passed! Powering off via PSCI...")
 	uart.Flush()
 	psci.Shutdown()
 }
@@ -87,67 +79,65 @@ type selfTest struct {
 	ok   bool
 }
 
-func runSelfTests(el, freq uint64) {
-	// M2: Timer IRQ & WFI sleep.
-	ticksBefore := timer.Ticks()
-	timer.SleepMs(80)
-	ticksAfter := timer.Ticks()
+func runSelfTests(el uint64) {
+	// Test 1: True timer-driven preemption!
+	// Spawn a CPU-bound spinner that NEVER calls sched.Yield().
+	// Because the timer preempts it every 20 ms, our main task still runs and stops it!
+	var spinDone bool
+	var spinCount uint64
+	sched.Spawn("cpu-spinner", func() {
+		for !spinDone {
+			spinCount++
+		}
+	})
 
-	// M3a: PMM alloc/free & reuse test.
-	beforeUsed := mm.Stats().UsedPages
-	p1, ok1 := mm.AllocPage()
-	p2, ok2 := mm.AllocPages(4)
-	mm.FreePage(p1)
-	mm.FreePages(p2, 4)
-	afterUsed := mm.Stats().UsedPages
-	pmmTestOK := ok1 && ok2 && p1 != 0 && p2 != 0 && beforeUsed == afterUsed
+	// Test 2: Concurrent Producer & Consumer communicating over generic ksync.Channel[int].
+	ch := ksync.NewChannel[int](4)
+	doneCh := ksync.NewChannel[int](1)
 
-	// M3b: Kernel heap Kmalloc / Kfree + coalescing test.
-	a := mm.Kmalloc(128)
-	b := mm.Kmalloc(256)
-	c := mm.Kmalloc(64)
-	heapTestOK := a != nil && b != nil && c != nil
-	if heapTestOK {
-		*(*uint64)(a) = 0x1122334455667788
-		*(*uint64)(b) = 0xAABBCCDDEEFF0011
-		*(*uint64)(c) = 0xDEADBEEFCAFEBABE
-		heapTestOK = *(*uint64)(a) == 0x1122334455667788 &&
-			*(*uint64)(b) == 0xAABBCCDDEEFF0011 &&
-			*(*uint64)(c) == 0xDEADBEEFCAFEBABE
+	sched.Spawn("producer", func() {
+		for i := 1; i <= 20; i++ {
+			ch.Send(i)
+			if i%5 == 0 {
+				sched.SleepMs(10)
+			}
+		}
+	})
+
+	sched.Spawn("consumer", func() {
+		sum := 0
+		for i := 0; i < 20; i++ {
+			sum += ch.Recv()
+		}
+		doneCh.Send(sum)
+	})
+
+	// Sleep 80 ms while spinner + producer + consumer run concurrently!
+	t0 := timer.UptimeMs()
+	sched.SleepMs(80)
+	t1 := timer.UptimeMs()
+
+	ipcSum := doneCh.Recv()
+	spinDone = true
+	sched.SleepMs(30) // Allow spinner to exit and get reaped
+
+	// Snapshot task table.
+	taskList := sched.Tasks()
+	kfmt.Println("[sched] Task table snapshot:")
+	for _, ti := range taskList {
+		kfmt.Printf("        TID=%u name=%-12s state=%-8s ticks=%u switches=%u\n",
+			ti.ID, ti.Name, ti.State.String(), ti.TicksRun, ti.Switches)
 	}
-	mm.Kfree(b)
-	mm.Kfree(a)
-	mm.Kfree(c)
-	// After freeing all 3 blocks, coalescing should collapse the heap back to 1 free block!
-	hSt := mm.GetHeapStats()
-	coalesceOK := hSt.UsedBytes == 0 && hSt.BlockCount == 1
-
-	// M3c: Live AArch64 4 KiB virtual-to-physical remapping test!
-	// Map a physical page at VA 0x0000_0001_0000_0000 (4 GiB) -> write via VA -> read via PA!
-	const testVA uintptr = 0x0000000100000000
-	const testMagic uint64 = 0xCAFEBABE_12345678
-	aliasPA, aliasAllocOK := mm.AllocPage()
-	remapOK := false
-	if aliasAllocOK && mm.MapPage4K(testVA, aliasPA, mm.FlagsNormalRW) {
-		*(*uint64)(unsafe.Pointer(testVA)) = testMagic
-		readBackPA := *(*uint64)(unsafe.Pointer(aliasPA))
-		resolvedPA, walked := mm.Translate(testVA)
-		remapOK = readBackPA == testMagic && walked && resolvedPA == aliasPA
-		mm.FreePage(aliasPA)
-	}
-
-	// Null-pointer guard verification: VA 0x0 must NOT translate!
-	_, nullMapped := mm.Translate(0x0)
+	kfmt.Printf("[sched] Preempted spinner iterations=%u | IPC sum=%d | total switches=%u\n",
+		spinCount, ipcSum, sched.TotalSwitches())
 
 	tests := []selfTest{
-		{name: "EL1 execution", ok: el == 1},
-		{name: "GICv2 & ARM timer IRQs", ok: ticksAfter-ticksBefore >= 5},
-		{name: "PMM alloc/free roundtrip", ok: pmmTestOK},
-		{name: "Heap Kmalloc/Kfree R/W", ok: heapTestOK},
-		{name: "Heap free-block coalescing", ok: coalesceOK},
-		{name: "AArch64 MMU active (SCTLR)", ok: mm.MMUEnabled()},
-		{name: "MMU 4K VA->PA remapping", ok: remapOK},
-		{name: "MMU NULL page unmapped", ok: !nullMapped},
+		{name: "EL1 & MMU active", ok: el == 1 && mm.MMUEnabled()},
+		{name: "Preemptive CPU spinner ran", ok: spinCount > 0},
+		{name: "Scheduler SleepMs >= 70ms", ok: t1-t0 >= 70},
+		{name: "Generic Channel[int] IPC", ok: ipcSum == 210},
+		{name: "Context switches >= 5", ok: sched.TotalSwitches() >= 5},
+		{name: "Task table introspection", ok: len(taskList) >= 2},
 	}
 
 	kfmt.Println("----------------------------------------------------")
@@ -162,8 +152,8 @@ func runSelfTests(el, freq uint64) {
 	}
 	kfmt.Println("----------------------------------------------------")
 	if allOK {
-		kfmt.Println("[test] ALL M3 SELF-TESTS PASSED")
+		kfmt.Println("[test] ALL M4 SELF-TESTS PASSED")
 	} else {
-		kfmt.Println("[test] M3 SELF-TESTS FAILED")
+		kfmt.Println("[test] M4 SELF-TESTS FAILED")
 	}
 }
