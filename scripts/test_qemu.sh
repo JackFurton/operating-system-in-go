@@ -29,6 +29,7 @@ cmd = [
     "qemu-system-aarch64",
     "-machine", "virt",
     "-cpu", "cortex-a53",
+    "-smp", "4",
     "-m", "128M",
     "-display", "none",
     "-serial", "stdio",
@@ -99,13 +100,14 @@ echo "[harness] === Session #1: Full GoOS Boot (Net+HTTP + EL0 + MMU + Sched + V
 LOG1="$TMPDIR_TEST/session1.log"
 run_session "$LOG1" "
 uname
+cores bench
 ifconfig
 ping 10.0.2.2
 exec /bin/hello
 exec /bin/fib
 exec /bin/fault
 mkdir /notes
-write /notes/hello.txt Hello from GoOS v0.10!
+write /notes/hello.txt Hello from GoOS v0.11!
 cat /notes/hello.txt
 demo
 poweroff
@@ -113,15 +115,17 @@ poweroff
 cat "$LOG1"
 
 grep -q "Welcome to GoOS" "$LOG1"
-grep -q "GoOS 0.10.0 aarch64 EL1" "$LOG1"
+grep -q "GoOS 0.11.0 aarch64 EL1" "$LOG1"
+grep -q "\[smp\]  4/4 Cortex-A53 cores online" "$LOG1"
+grep -q "\[smp\] Parallel primes < 100000 across 4 cores: count=9592" "$LOG1"
 grep -q "\[net\]  virtio-net" "$LOG1"
 grep -q "64 bytes from 10.0.2.2: icmp_seq=1" "$LOG1"
-grep -q '\[host-http\] GET /api/status -> HTTP 200: {"os":"GoOS","version":"0.10.0"' "$LOG1"
-grep -q '\[host-http\] GET /proc/version -> HTTP 200: GoOS 0.10.0' "$LOG1"
+grep -q '\[host-http\] GET /api/status -> HTTP 200: {"os":"GoOS","version":"0.11.0"' "$LOG1"
+grep -q '\[host-http\] GET /proc/version -> HTTP 200: GoOS 0.11.0' "$LOG1"
 grep -q "\[el0:/bin/hello\] Hello from unprivileged EL0 userspace!" "$LOG1"
 grep -q "0 1 1 2 3 5 8 13 21 34 55 89 144 233 377 610" "$LOG1"
 grep -q "\[el0-fault\] Killed user process: EC=0x24" "$LOG1"
-grep -q "Hello from GoOS v0.10!" "$LOG1"
+grep -q "Hello from GoOS v0.11!" "$LOG1"
 grep -q "DEMO_OK" "$LOG1"
 
 echo "[harness] === Session #2: Reboot & verify GoFS persistence ==="
@@ -134,6 +138,6 @@ poweroff
 cat "$LOG2"
 
 grep -q "GoFS mounted existing persistent volume" "$LOG2"
-grep -q "Hello from GoOS v0.10!" "$LOG2"
+grep -q "Hello from GoOS v0.11!" "$LOG2"
 
-echo "[harness] SUCCESS: All GoOS v0.10 full-stack + live HTTP assertions passed!"
+echo "[harness] SUCCESS: All GoOS v0.11 full-stack + SMP + HTTP assertions passed!"

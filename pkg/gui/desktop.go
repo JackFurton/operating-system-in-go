@@ -9,6 +9,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
+	"github.com/JackFurton/operating-system-in-go/pkg/smp"
 	"github.com/JackFurton/operating-system-in-go/pkg/term"
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 	"github.com/JackFurton/operating-system-in-go/pkg/trap"
@@ -365,9 +366,23 @@ func (d *Desktop) drawOverview() {
 	wx, wy, ww, wh := 20, 52, 410, 510
 	c.DrawWindow(wx, wy, ww, wh, "System Monitor (EL1 + MMU)", colCyan)
 
-	// Kernel Banner
-	c.DrawText(wx+16, wy+44, "GoOS "+d.Version, colCyan, 2)
-	c.DrawText(wx+16, wy+68, "ARM Cortex-A53 | TinyGo Bare-Metal | 100Hz Timer", colSubtext, 1)
+	// Kernel Banner + live SMP core pills
+	c.DrawText(wx+16, wy+42, "GoOS "+d.Version, colCyan, 2)
+	snap := smp.Snapshot()
+	for cid := 0; cid < smp.MaxCores; cid++ {
+		px := wx + 228 + cid*42
+		py := wy + 40
+		col := colSurface2
+		fg := colSubtext
+		if snap[cid].Online != 0 {
+			col = 0x243B32
+			fg = colGreen
+		}
+		c.FillRoundedRect(px, py, 36, 18, 4, col)
+		c.DrawRect(px, py, 36, 18, fg)
+		c.DrawText(px+8, py+5, "C"+u64Str(uint64(cid)), fg, 1)
+	}
+	c.DrawText(wx+16, wy+68, "ARM Cortex-A53 x"+u64Str(uint64(smp.OnlineCount()))+" | TinyGo Bare-Metal | 100Hz", colSubtext, 1)
 
 	// Memory Progress Bar
 	pm := mm.Stats()

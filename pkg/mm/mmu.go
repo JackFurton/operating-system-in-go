@@ -128,6 +128,12 @@ func RootTableAddr() uintptr {
 	return l1TableAddr
 }
 
+// MAIRValue returns the MAIR_EL1 configuration used by GoOS (for SMP bring-up).
+func MAIRValue() uint64 { return mairValue }
+
+// TCRValue returns the TCR_EL1 configuration used by GoOS (for SMP bring-up).
+func TCRValue() uint64 { return tcrValue }
+
 // MapPage4K maps a single 4 KiB virtual address va to physical address pa
 // with the given AArch64 page attributes, allocating intermediate L2/L3 tables
 // from the PMM on demand.

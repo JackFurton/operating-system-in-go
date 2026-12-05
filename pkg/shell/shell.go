@@ -10,6 +10,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/net"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
+	"github.com/JackFurton/operating-system-in-go/pkg/smp"
 	"github.com/JackFurton/operating-system-in-go/pkg/term"
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 	"github.com/JackFurton/operating-system-in-go/pkg/trap"
@@ -222,6 +223,8 @@ func (s *Shell) Execute(line string) {
 		s.cmdIfconfig()
 	case "ping":
 		s.cmdPing(args[1:])
+	case "cores":
+		s.cmdCores(args[1:])
 	case "clear":
 		kfmt.Print("\x1b[2J\x1b[H")
 	case "gui":
@@ -269,6 +272,7 @@ func (s *Shell) cmdHelp() {
 	kfmt.Println("    exec <bin>            Load and run an ELF64 binary in EL0 userspace")
 	kfmt.Println("    ifconfig              Show VirtIO-Net IP, MAC, and HTTP server stats")
 	kfmt.Println("    ping [ip]             Send ICMP Echo requests (default 10.0.2.2)")
+	kfmt.Println("    cores [bench]         Show SMP cores (or run 4-core parallel prime bench)")
 	kfmt.Println("    gui                   Launch graphical framebuffer desktop")
 	kfmt.Println("    clear                 Clear terminal screen")
 	kfmt.Println("    reboot / poweroff     Reset or shut down VM via ARM PSCI")
@@ -627,6 +631,28 @@ func parseIPv4(s string) ([4]byte, bool) {
 		digits++
 	}
 	return out, part == 4
+}
+
+func (s *Shell) cmdCores(args []string) {
+	if len(args) > 0 && args[0] == "bench" {
+		total, ms, n := smp.RunPrimeBench(100000)
+		kfmt.Printf("[smp] Parallel primes < 100000 across %d cores: count=%u in %u ms\n", n, total, ms)
+	}
+	snap := smp.Snapshot()
+	kfmt.Printf("%s%-4s %-8s %-4s %-18s %-6s %-10s%s\n",
+		ansiBold, "CPU", "STATE", "MMU", "MIDR_EL1", "JOBS", "PRIMES", ansiReset)
+	for i := 0; i < smp.MaxCores; i++ {
+		st := "OFFLINE"
+		if snap[i].Online != 0 {
+			st = "ONLINE"
+		}
+		mmu := "off"
+		if snap[i].MMUOn != 0 {
+			mmu = "on"
+		}
+		kfmt.Printf("%-4d %-8s %-4s %p %-6u %u\n",
+			i, st, mmu, snap[i].MIDR, snap[i].JobsDone, snap[i].LastPrimes)
+	}
 }
 
 func splitFields(s string) []string {

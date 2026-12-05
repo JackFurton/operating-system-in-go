@@ -5,6 +5,7 @@ package procfs
 import (
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
+	"github.com/JackFurton/operating-system-in-go/pkg/smp"
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 	"github.com/JackFurton/operating-system-in-go/pkg/vfs"
 )
@@ -21,7 +22,7 @@ func New(version string) *FS {
 
 func (p *FS) Name() string { return "procfs" }
 
-var procFiles = []string{"version", "uptime", "meminfo", "tasks"}
+var procFiles = []string{"version", "uptime", "meminfo", "tasks", "cpuinfo"}
 
 func (p *FS) List(path string) ([]vfs.Entry, error) {
 	if path != "/" {
@@ -101,6 +102,25 @@ func (p *FS) generate(name string) ([]byte, bool) {
 				padRight(t.State.String(), 10) +
 				padRight(u64Str(t.TicksRun), 7) +
 				u64Str(t.Switches) + "\n"
+		}
+		return []byte(s), true
+	case "cpuinfo":
+		snap := smp.Snapshot()
+		s := "CPU  STATE    MMU  JOBS  LAST_PRIMES\n"
+		for i := 0; i < smp.MaxCores; i++ {
+			st := "OFFLINE"
+			if snap[i].Online != 0 {
+				st = "ONLINE"
+			}
+			mmu := "off"
+			if snap[i].MMUOn != 0 {
+				mmu = "on"
+			}
+			s += padRight(u64Str(uint64(i)), 5) +
+				padRight(st, 9) +
+				padRight(mmu, 5) +
+				padRight(u64Str(snap[i].JobsDone), 6) +
+				u64Str(snap[i].LastPrimes) + "\n"
 		}
 		return []byte(s), true
 	default:

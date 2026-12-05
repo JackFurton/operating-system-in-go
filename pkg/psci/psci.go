@@ -3,9 +3,10 @@
 package psci
 
 const (
-	// Standard ARM PSCI 0.2 function IDs (SMC32/HVC32 calling convention).
+	// Standard ARM PSCI 0.2 function IDs (SMC32/HVC32 and SMC64/HVC64).
 	fnSystemOff   uint64 = 0x84000008
 	fnSystemReset uint64 = 0x84000009
+	fnCPUOn64     uint64 = 0xC4000003
 )
 
 //export psciCall
@@ -58,6 +59,12 @@ func Reboot() {
 	for {
 		cpuWFI()
 	}
+}
+
+// CPUOn boots a secondary AArch64 core at entryAddr with contextID in x0.
+// Returns 0 on success or a negative PSCI error code.
+func CPUOn(mpidr, entryAddr, contextID uint64) int64 {
+	return int64(psciCall(fnCPUOn64, mpidr, entryAddr, contextID))
 }
 
 // CurrentEL returns the current AArch64 Exception Level (0, 1, 2, or 3).

@@ -24,6 +24,7 @@ TARGET_JSON := targets/aarch64-virt.json
 QEMU_BASE_FLAGS := \
 	-machine virt \
 	-cpu cortex-a53 \
+	-smp 4 \
 	-m 128M \
 	-no-reboot \
 	-global virtio-mmio.force-legacy=false \
