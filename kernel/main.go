@@ -10,6 +10,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/gui"
 	"github.com/JackFurton/operating-system-in-go/pkg/kfmt"
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
+	"github.com/JackFurton/operating-system-in-go/pkg/net"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
 	"github.com/JackFurton/operating-system-in-go/pkg/shell"
@@ -25,7 +26,7 @@ import (
 
 const (
 	osName    = "GoOS"
-	osVersion = "0.9.0"
+	osVersion = "0.10.0"
 )
 
 func main() {
@@ -106,6 +107,15 @@ func main() {
 	user.Init()
 	userbin.Install()
 	kfmt.Println("[user] EL0 userspace & ELF64 loader ready (/bin/hello, /bin/fib, /bin/fault)")
+
+	// M10: VirtIO-Net + pure-Go Ethernet/ARP/IPv4/ICMP/TCP + HTTP server on :80.
+	if nic, ok := virtio.InitNet(); ok {
+		netStack := net.Init(nic, osVersion)
+		mac := nic.MAC()
+		kfmt.Printf("[net]  virtio-net slot=%d mac=%02x:%02x:%02x:%02x:%02x:%02x ip=10.0.2.15 http=:80\n",
+			nic.Slot(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5])
+		sched.Spawn("netd", netStack.RunDaemon)
+	}
 
 	// Background heartbeat daemon so `ps` shows live multi-tasking activity.
 	sched.Spawn("heartbeat", func() {

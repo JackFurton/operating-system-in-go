@@ -28,7 +28,9 @@ QEMU_BASE_FLAGS := \
 	-no-reboot \
 	-global virtio-mmio.force-legacy=false \
 	-drive if=none,file=$(DISK_IMG),format=raw,id=hd0 \
-	-device virtio-blk-device,drive=hd0
+	-device virtio-blk-device,drive=hd0 \
+	-netdev user,id=net0,hostfwd=tcp:127.0.0.1:18080-:80 \
+	-device virtio-net-device,netdev=net0
 
 QEMU_GUI_FLAGS := \
 	-device ramfb \
