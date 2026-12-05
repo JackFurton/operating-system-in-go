@@ -157,3 +157,13 @@ flushTLB:
 readSCTLR:
     mrs     x0, sctlr_el1
     ret
+
+/* void flushICache(void) -> Synchronize instruction cache after loading executable code */
+.global flushICache
+.type flushICache, %function
+flushICache:
+    dsb     ish
+    ic      iallu
+    dsb     ish
+    isb
+    ret

@@ -122,9 +122,9 @@ exception_vectors:
     VECTOR_ENTRY vec_el1h_fiq
     VECTOR_ENTRY vec_el1h_serror
 
-    /* Lower EL using AArch64 */
-    VECTOR_ENTRY vec_unhandled_8
-    VECTOR_ENTRY vec_unhandled_9
+    /* Lower EL using AArch64 (EL0 user programs) */
+    VECTOR_ENTRY vec_el0_sync
+    VECTOR_ENTRY vec_el0_irq
     VECTOR_ENTRY vec_unhandled_10
     VECTOR_ENTRY vec_unhandled_11
 
@@ -150,6 +150,22 @@ vec_el1h_irq:
     RESTORE_CONTEXT
     eret
 
+vec_el0_sync:
+    SAVE_CONTEXT
+    mov     x0, sp
+    mrs     x1, esr_el1
+    mrs     x2, far_el1
+    bl      goosHandleLowerSync
+    RESTORE_CONTEXT
+    eret
+
+vec_el0_irq:
+    SAVE_CONTEXT
+    mov     x0, sp
+    bl      goosHandleIRQ
+    RESTORE_CONTEXT
+    eret
+
 vec_el1h_fiq:
     mov     x0, #6
     b       vec_unhandled_common
@@ -162,8 +178,6 @@ vec_unhandled_0:  mov x0, #0;  b vec_unhandled_common
 vec_unhandled_1:  mov x0, #1;  b vec_unhandled_common
 vec_unhandled_2:  mov x0, #2;  b vec_unhandled_common
 vec_unhandled_3:  mov x0, #3;  b vec_unhandled_common
-vec_unhandled_8:  mov x0, #8;  b vec_unhandled_common
-vec_unhandled_9:  mov x0, #9;  b vec_unhandled_common
 vec_unhandled_10: mov x0, #10; b vec_unhandled_common
 vec_unhandled_11: mov x0, #11; b vec_unhandled_common
 vec_unhandled_12: mov x0, #12; b vec_unhandled_common

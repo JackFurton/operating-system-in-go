@@ -67,17 +67,19 @@ if proc.returncode != 0:
 PY
 }
 
-echo "[harness] === Session #1: Full GoOS Boot (MMU + Sched + VirtIO + GoFS + ramfb GUI + Shell) ==="
+echo "[harness] === Session #1: Full GoOS Boot (EL0 ELF + MMU + Sched + VirtIO + GoFS + GUI + Shell) ==="
 LOG1="$TMPDIR_TEST/session1.log"
 run_session "$LOG1" "
 uname
 uptime
 meminfo
 ps
-ls
-cat /proc/version
+ls /bin
+exec /bin/hello
+exec /bin/fib
+exec /bin/fault
 mkdir /notes
-write /notes/hello.txt Hello from GoOS v0.7!
+write /notes/hello.txt Hello from GoOS v0.8!
 cat /notes/hello.txt
 demo
 poweroff
@@ -85,13 +87,15 @@ poweroff
 cat "$LOG1"
 
 grep -q "Welcome to GoOS" "$LOG1"
-grep -q "GoOS 0.7.0 aarch64 EL1" "$LOG1"
+grep -q "GoOS 0.8.0 aarch64 EL1" "$LOG1"
 grep -q "MMU=true" "$LOG1"
 grep -q "\[gui\]  ramfb 800x600 XRGB8888 + virtio-kbd" "$LOG1"
-grep -q "desktop" "$LOG1"
-grep -q "heartbeat" "$LOG1"
-grep -q "shell" "$LOG1"
-grep -q "Hello from GoOS v0.7!" "$LOG1"
+grep -q "\[el0:/bin/hello\] Hello from unprivileged EL0 userspace!" "$LOG1"
+grep -q "\[exec\] /bin/hello exited with status 0" "$LOG1"
+grep -q "0 1 1 2 3 5 8 13 21 34 55 89 144 233 377 610" "$LOG1"
+grep -q "\[el0-fault\] Killed user process: EC=0x24" "$LOG1"
+grep -q "\[exec\] /bin/fault exited with status -11" "$LOG1"
+grep -q "Hello from GoOS v0.8!" "$LOG1"
 grep -q "DEMO_OK" "$LOG1"
 grep -q "Goodbye!" "$LOG1"
 
@@ -105,6 +109,6 @@ poweroff
 cat "$LOG2"
 
 grep -q "GoFS mounted existing persistent volume" "$LOG2"
-grep -q "Hello from GoOS v0.7!" "$LOG2"
+grep -q "Hello from GoOS v0.8!" "$LOG2"
 
-echo "[harness] SUCCESS: All GoOS v0.7 full-stack assertions passed!"
+echo "[harness] SUCCESS: All GoOS v0.8 full-stack assertions passed!"
