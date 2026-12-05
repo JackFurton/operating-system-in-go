@@ -1,4 +1,4 @@
-# GoOS — AArch64 Bare-Metal Operating System in Go
+# GoOS: AArch64 Bare-Metal Operating System in Go
 
 LLVM_BIN := /opt/homebrew/opt/llvm/bin
 LLD_BIN  := /opt/homebrew/opt/lld/bin

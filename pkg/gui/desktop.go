@@ -665,7 +665,7 @@ func (d *Desktop) drawLife() {
 	if d.lifeStop {
 		status = "PAUSED"
 	}
-	c.DrawWindow(wx, wy, ww, wh, "Conway's Game of Life — Gen "+u64Str(d.lifeGen)+" ["+status+"]", colTeal)
+	c.DrawWindow(wx, wy, ww, wh, "Conway's Game of Life (Gen "+u64Str(d.lifeGen)+", "+status+")", colTeal)
 	c.DrawText(wx+16, wy+40, "[Space] Randomize   [G] Gosper Glider Gun   [P] Pause/Resume", colSubtext, 1)
 
 	cell := 12

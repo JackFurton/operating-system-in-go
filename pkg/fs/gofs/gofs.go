@@ -125,7 +125,7 @@ func (fs *FS) format() error {
 	))
 	_ = fs.Mkdir("/etc")
 	_ = fs.WriteFile("/etc/motd", []byte(
-		"GoOS AArch64 — Bare-Metal Operating System in Go\n"+
+		"GoOS AArch64: Bare-Metal Operating System in Go\n"+
 			"Type `help` for commands or `gui` for the graphical desktop!\n",
 	))
 	return nil
