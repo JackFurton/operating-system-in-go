@@ -37,7 +37,7 @@ QEMU_GUI_FLAGS := \
 	-device ramfb \
 	-device virtio-keyboard-device
 
-.PHONY: all build disk run run-gui screenshot demo-gif test clean
+.PHONY: all build disk run run-gui screenshot demo-gif demo-gifs test clean
 
 all: build
 
@@ -70,7 +70,13 @@ screenshot: build $(DISK_IMG)
 	./scripts/capture_screenshot.sh $(KERNEL_ELF) $(DISK_IMG) docs/goos-desktop.png
 
 demo-gif: build
-	go run scripts/record_demo.go $(KERNEL_ELF) docs/goos-demo.gif
+	go run scripts/record_demo.go all $(KERNEL_ELF) docs/goos-demo.gif
+
+demo-gifs: build
+	go run scripts/record_demo.go all $(KERNEL_ELF) docs/goos-demo.gif
+	go run scripts/record_demo.go terminal $(KERNEL_ELF) docs/demo-terminal.gif
+	go run scripts/record_demo.go snake $(KERNEL_ELF) docs/demo-snake.gif
+	go run scripts/record_demo.go life $(KERNEL_ELF) docs/demo-life.gif
 
 test: build
 	./scripts/test_qemu.sh $(KERNEL_ELF)

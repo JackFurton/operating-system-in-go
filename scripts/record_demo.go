@@ -1,8 +1,11 @@
 //go:build ignore
 
 // record_demo boots GoOS headlessly in QEMU with ramfb + virtio-keyboard,
-// drives both the serial shell and VirtIO keyboard over QMP, captures frames
-// via QMP screendump, and encodes a crisp animated GIF at docs/goos-demo.gif.
+// drives the serial shell and VirtIO keyboard over QMP, captures frames via
+// QMP screendump, and encodes lossless-palette animated GIFs.
+//
+// Usage:
+//   go run scripts/record_demo.go [all|terminal|snake|life] [kernel.elf] [out.gif]
 package main
 
 import (
@@ -42,7 +45,6 @@ func dialQMP(sock string) (*qmpConn, error) {
 		return nil, err
 	}
 	q := &qmpConn{conn: conn, r: bufio.NewReader(conn)}
-	// Read QMP greeting.
 	if _, err := q.r.ReadBytes('\n'); err != nil {
 		conn.Close()
 		return nil, err
@@ -101,8 +103,8 @@ func (q *qmpConn) close() {
 
 type rawFrame struct {
 	w, h  int
-	rgb   []byte // w*h*3 bytes
-	delay int    // in 100ths of a second
+	rgb   []byte
+	delay int // 100ths of a second
 }
 
 func loadPPM(path string, delay int) (rawFrame, error) {
@@ -110,7 +112,6 @@ func loadPPM(path string, delay int) (rawFrame, error) {
 	if err != nil {
 		return rawFrame{}, err
 	}
-	// Parse P6 header: "P6\n<w> <h>\n255\n"
 	i := 0
 	nextToken := func() string {
 		for i < len(data) {
@@ -132,15 +133,14 @@ func loadPPM(path string, delay int) (rawFrame, error) {
 		return string(data[start:i])
 	}
 
-	magic := nextToken()
-	if magic != "P6" {
+	if magic := nextToken(); magic != "P6" {
 		return rawFrame{}, fmt.Errorf("unexpected PPM magic %q", magic)
 	}
 	w, _ := strconv.Atoi(nextToken())
 	h, _ := strconv.Atoi(nextToken())
-	_ = nextToken() // maxval (255)
+	_ = nextToken()
 	if i < len(data) {
-		i++ // single whitespace byte after maxval
+		i++
 	}
 	need := w * h * 3
 	if len(data)-i < need {
@@ -151,10 +151,26 @@ func loadPPM(path string, delay int) (rawFrame, error) {
 	return rawFrame{w: w, h: h, rgb: rgb, delay: delay}, nil
 }
 
-// buildPalette creates an exact <=256-color palette for GoOS's UI.
-// If more than 256 unique RGB values exist (due to smooth gradients), it
-// quantizes slightly (masking the lowest 2 bits per channel) so all UI colors
-// stay crisp without dithering noise.
+// findColorCenter scans the Snake playfield (70..730, 122..540) for an exact RGB color.
+func findColorCenter(f rawFrame, r, g, b byte) (cx, cy int, ok bool) {
+	var sumX, sumY, cnt int
+	for y := 122; y < 540 && y < f.h; y += 2 {
+		row := y * f.w * 3
+		for x := 70; x < 730 && x < f.w; x += 2 {
+			p := row + x*3
+			if f.rgb[p] == r && f.rgb[p+1] == g && f.rgb[p+2] == b {
+				sumX += x
+				sumY += y
+				cnt++
+			}
+		}
+	}
+	if cnt == 0 {
+		return 0, 0, false
+	}
+	return sumX / cnt, sumY / cnt, true
+}
+
 func buildPalette(frames []rawFrame) (color.Palette, map[uint32]uint8, uint8) {
 	tryShift := func(shift uint8) (color.Palette, map[uint32]uint8, bool) {
 		lut := make(map[uint32]uint8, 256)
@@ -177,13 +193,11 @@ func buildPalette(frames []rawFrame) (color.Palette, map[uint32]uint8, uint8) {
 		}
 		return pal, lut, true
 	}
-
 	for shift := uint8(0); shift <= 4; shift++ {
 		if pal, lut, ok := tryShift(shift); ok {
 			return pal, lut, shift
 		}
 	}
-	// Fallback (should never happen for GoOS UI).
 	pal, lut, _ := tryShift(5)
 	return pal, lut, 5
 }
@@ -194,7 +208,7 @@ func encodeGIF(outPath string, frames []rawFrame) error {
 	}
 	pal, lut, shift := buildPalette(frames)
 	mask := uint8(0xFF << shift)
-	fmt.Printf("[demo-gif] Built crisp palette: %d colors (quantShift=%d) across %d frames\n",
+	fmt.Printf("[demo-gif] Palette: %d colors (quantShift=%d) across %d captured frames\n",
 		len(pal), shift, len(frames))
 
 	w, h := frames[0].w, frames[0].h
@@ -217,7 +231,6 @@ func encodeGIF(outPath string, frames []rawFrame) error {
 			curPix[i] = lut[uint32(r)<<16|uint32(g)<<8|uint32(b)]
 		}
 
-		// Crop dirty bounding box relative to previous frame to slash GIF size!
 		minX, minY, maxX, maxY := 0, 0, w, h
 		if idx > 0 && prevPix != nil {
 			minX, minY, maxX, maxY = w, h, -1, -1
@@ -241,7 +254,6 @@ func encodeGIF(outPath string, frames []rawFrame) error {
 				}
 			}
 			if maxX < minX {
-				// Identical frame: extend previous frame's delay instead of emitting a duplicate.
 				anim.Delay[len(anim.Delay)-1] += f.delay
 				continue
 			}
@@ -272,13 +284,18 @@ func encodeGIF(outPath string, frames []rawFrame) error {
 }
 
 func main() {
+	scene := "all"
 	kernel := "build/goos.elf"
 	outGIF := "docs/goos-demo.gif"
+
 	if len(os.Args) > 1 {
-		kernel = os.Args[1]
+		scene = os.Args[1]
 	}
 	if len(os.Args) > 2 {
-		outGIF = os.Args[2]
+		kernel = os.Args[2]
+	}
+	if len(os.Args) > 3 {
+		outGIF = os.Args[3]
 	}
 
 	tmpDir, err := os.MkdirTemp("", "goos-demo-*")
@@ -339,7 +356,7 @@ func main() {
 	defer qmp.close()
 
 	var frames []rawFrame
-	capture := func(delayCs int) {
+	capture := func(delayCs int) rawFrame {
 		if err := qmp.screendump(ppm); err != nil {
 			panic(err)
 		}
@@ -348,93 +365,197 @@ func main() {
 			panic(err)
 		}
 		frames = append(frames, f)
+		return f
 	}
 
 	sendShell := func(line string) {
 		_, _ = io.WriteString(stdin, line+"\n")
 	}
 
-	// Wait for initial boot & first desktop frames.
+	typeShell := func(line string, stepDelay time.Duration) {
+		for i := 0; i < len(line); i++ {
+			_, _ = io.WriteString(stdin, line[i:i+1])
+			time.Sleep(stepDelay)
+		}
+		_, _ = io.WriteString(stdin, "\n")
+	}
+
 	time.Sleep(1100 * time.Millisecond)
 
-	// Scene 1: Overview desktop (4 SMP cores C0..C3) + live shell commands.
-	fmt.Println("[demo-gif] Recording Scene 1: Overview desktop (4-core SMP)...")
-	for i := 0; i < 4; i++ {
-		capture(18)
-		time.Sleep(160 * time.Millisecond)
-	}
-	sendShell("spawn worker")
-	sendShell("mkdir /notes")
-	for i := 0; i < 6; i++ {
-		capture(18)
-		time.Sleep(170 * time.Millisecond)
-	}
+	switch scene {
+	case "terminal":
+		fmt.Println("[demo-gif] Recording focused GUI Terminal showcase...")
+		_ = qmp.sendKey("5")
+		time.Sleep(180 * time.Millisecond)
+		capture(45)
 
-	// Scene 2: Built-in GUI Terminal running SMP bench, EL0 ELF, and GoScript live!
-	fmt.Println("[demo-gif] Recording Scene 2: Built-in GUI Terminal (5:Term)...")
-	_ = qmp.sendKey("5")
-	time.Sleep(180 * time.Millisecond)
-	capture(35)
-	sendShell("cores bench")
-	time.Sleep(240 * time.Millisecond)
-	capture(65)
-	sendShell("exec /bin/hello")
-	time.Sleep(260 * time.Millisecond)
-	capture(65)
-	sendShell("exec /bin/fault")
-	time.Sleep(260 * time.Millisecond)
-	capture(70)
-	sendShell("run /scripts/demo.gs")
-	time.Sleep(260 * time.Millisecond)
-	capture(85)
-
-	// Leave Terminal view via Esc before switching to Snake.
-	_ = qmp.sendKey("esc")
-	time.Sleep(150 * time.Millisecond)
-
-	// Scene 3: Playable Snake driven via real VirtIO keyboard QMP events!
-	fmt.Println("[demo-gif] Recording Scene 3: Snake game (VirtIO keyboard input)...")
-	_ = qmp.sendKey("2")
-	time.Sleep(160 * time.Millisecond)
-	snakeMoves := []string{"", "", "s", "", "", "d", "", "", "w", "", "", "a", "", "", "s", "", "", "d"}
-	for _, mv := range snakeMoves {
-		if mv != "" {
-			_ = qmp.sendKey(mv)
+		cmds := []struct {
+			cmd   string
+			wait  time.Duration
+			pause int
+		}{
+			{"cores bench", 250 * time.Millisecond, 90},
+			{"exec /bin/hello", 280 * time.Millisecond, 90},
+			{"exec /bin/fib", 250 * time.Millisecond, 85},
+			{"exec /bin/fault", 250 * time.Millisecond, 100},
+			{"ping 10.0.2.2", 850 * time.Millisecond, 95},
+			{"run /scripts/demo.gs", 280 * time.Millisecond, 120},
 		}
-		time.Sleep(140 * time.Millisecond)
-		capture(14)
-	}
+		for _, item := range cmds {
+			typeShell(item.cmd, 25*time.Millisecond)
+			capture(16)
+			time.Sleep(item.wait)
+			capture(item.pause)
+		}
 
-	// Scene 4: Full-screen Conway's Game of Life (Gosper Glider Gun -> Randomize).
-	fmt.Println("[demo-gif] Recording Scene 4: Conway's Game of Life...")
-	_ = qmp.sendKey("3")
-	time.Sleep(150 * time.Millisecond)
-	for i := 0; i < 8; i++ {
-		capture(14)
+	case "snake":
+		fmt.Println("[demo-gif] Recording Snake with live framebuffer autopilot...")
+		_ = qmp.sendKey("2")
+		time.Sleep(180 * time.Millisecond)
+		curDir := "d"
+		for step := 0; step < 52; step++ {
+			f := capture(11)
+			hx, hy, okH := findColorCenter(f, 0x94, 0xE2, 0xD5) // colTeal snake head
+			fx, fy, okF := findColorCenter(f, 0xF3, 0x8B, 0xA8) // colRed apple
+			if okH && okF {
+				want := curDir
+				dx := fx - hx
+				dy := fy - hy
+				abs := func(v int) int {
+					if v < 0 {
+						return -v
+					}
+					return v
+				}
+				if abs(dx) >= abs(dy) {
+					if dx > 8 {
+						if curDir != "a" {
+							want = "d"
+						} else if dy >= 0 {
+							want = "s"
+						} else {
+							want = "w"
+						}
+					} else if dx < -8 {
+						if curDir != "d" {
+							want = "a"
+						} else if dy >= 0 {
+							want = "s"
+						} else {
+							want = "w"
+						}
+					}
+				} else {
+					if dy > 8 {
+						if curDir != "w" {
+							want = "s"
+						} else if dx >= 0 {
+							want = "d"
+						} else {
+							want = "a"
+						}
+					} else if dy < -8 {
+						if curDir != "s" {
+							want = "w"
+						} else if dx >= 0 {
+							want = "d"
+						} else {
+							want = "a"
+						}
+					}
+				}
+				if want != curDir {
+					_ = qmp.sendKey(want)
+					curDir = want
+				}
+			}
+			time.Sleep(125 * time.Millisecond)
+		}
+
+	case "life":
+		fmt.Println("[demo-gif] Recording Conway's Game of Life (Gosper Glider Gun + Randomize)...")
+		_ = qmp.sendKey("3")
+		time.Sleep(160 * time.Millisecond)
+		for i := 0; i < 28; i++ {
+			capture(11)
+			time.Sleep(130 * time.Millisecond)
+		}
+		_ = qmp.sendKey("spc")
 		time.Sleep(150 * time.Millisecond)
-	}
-	_ = qmp.sendKey("spc")
-	time.Sleep(150 * time.Millisecond)
-	for i := 0; i < 6; i++ {
-		capture(14)
+		for i := 0; i < 20; i++ {
+			capture(11)
+			time.Sleep(130 * time.Millisecond)
+		}
+
+	default: // "all"
+		fmt.Println("[demo-gif] Recording full tour (Overview, Terminal, Snake, Life, Files)...")
+		for i := 0; i < 4; i++ {
+			capture(18)
+			time.Sleep(160 * time.Millisecond)
+		}
+		sendShell("spawn worker")
+		sendShell("mkdir /notes")
+		for i := 0; i < 5; i++ {
+			capture(18)
+			time.Sleep(170 * time.Millisecond)
+		}
+
+		_ = qmp.sendKey("5")
+		time.Sleep(180 * time.Millisecond)
+		capture(35)
+		sendShell("cores bench")
+		time.Sleep(240 * time.Millisecond)
+		capture(60)
+		sendShell("exec /bin/hello")
+		time.Sleep(260 * time.Millisecond)
+		capture(60)
+		sendShell("exec /bin/fault")
+		time.Sleep(260 * time.Millisecond)
+		capture(65)
+		sendShell("run /scripts/demo.gs")
+		time.Sleep(260 * time.Millisecond)
+		capture(80)
+
+		_ = qmp.sendKey("esc")
 		time.Sleep(150 * time.Millisecond)
+
+		_ = qmp.sendKey("2")
+		time.Sleep(160 * time.Millisecond)
+		snakeMoves := []string{"", "", "s", "", "", "d", "", "", "w", "", "", "a", "", "", "s", "", "", "d"}
+		for _, mv := range snakeMoves {
+			if mv != "" {
+				_ = qmp.sendKey(mv)
+			}
+			time.Sleep(140 * time.Millisecond)
+			capture(14)
+		}
+
+		_ = qmp.sendKey("3")
+		time.Sleep(150 * time.Millisecond)
+		for i := 0; i < 8; i++ {
+			capture(14)
+			time.Sleep(150 * time.Millisecond)
+		}
+		_ = qmp.sendKey("spc")
+		time.Sleep(150 * time.Millisecond)
+		for i := 0; i < 6; i++ {
+			capture(14)
+			time.Sleep(150 * time.Millisecond)
+		}
+
+		_ = qmp.sendKey("4")
+		time.Sleep(160 * time.Millisecond)
+		capture(70)
+		_ = qmp.sendKey("spc")
+		time.Sleep(180 * time.Millisecond)
+		_ = qmp.sendKey("spc")
+		time.Sleep(180 * time.Millisecond)
+		capture(70)
+
+		_ = qmp.sendKey("1")
+		time.Sleep(180 * time.Millisecond)
+		capture(45)
 	}
-
-	// Scene 5: GoFS & /proc File Explorer.
-	fmt.Println("[demo-gif] Recording Scene 5: GoFS & /proc File Explorer...")
-	_ = qmp.sendKey("4")
-	time.Sleep(160 * time.Millisecond)
-	capture(70)
-	_ = qmp.sendKey("spc")
-	time.Sleep(180 * time.Millisecond)
-	_ = qmp.sendKey("spc")
-	time.Sleep(180 * time.Millisecond)
-	capture(70)
-
-	// Return to Overview for a clean loop back to frame 0!
-	_ = qmp.sendKey("1")
-	time.Sleep(180 * time.Millisecond)
-	capture(45)
 
 	qmp.close()
 	_ = cmd.Wait()

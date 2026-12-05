@@ -12,6 +12,14 @@ No Linux kernel underneath. No C runtime. Around 470 lines of AArch64 assembly h
 
 ---
 
+## Feature Demos
+
+| Built-in GUI Terminal (SMP + EL0 + ICMP + GoScript) | Playable Snake (VirtIO Keyboard) | Conway's Game of Life (Gosper Glider Gun) |
+| :---: | :---: | :---: |
+| ![GoOS GUI Terminal](docs/demo-terminal.gif) | ![GoOS Snake](docs/demo-snake.gif) | ![GoOS Game of Life](docs/demo-life.gif) |
+
+---
+
 ## Completed Milestones & Learning Guides
 
 Every milestone was tracked with GitHub Milestones, Issues (`#1`-`#7`, `#17`-`#21`), Pull Requests, automated QEMU integration tests, and a Go + OS learning guide in `docs/`:

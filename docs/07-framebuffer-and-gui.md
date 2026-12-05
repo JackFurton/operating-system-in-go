@@ -27,6 +27,10 @@ Using the VirtIO 1.2 MMIO transport from Milestone 5, GoOS finds `virtio-keyboar
 
 ![GoOS Desktop Screenshot](goos-desktop.png)
 
+![GoOS Snake](demo-snake.gif)
+
+![GoOS Game of Life](demo-life.gif)
+
 ## Running with a window
 
 ```bash
