@@ -87,7 +87,7 @@ poweroff
 cat "$LOG1"
 
 grep -q "Welcome to GoOS" "$LOG1"
-grep -q "GoOS 0.8.0 aarch64 EL1" "$LOG1"
+grep -q "GoOS 0.9.0 aarch64 EL1" "$LOG1"
 grep -q "MMU=true" "$LOG1"
 grep -q "\[gui\]  ramfb 800x600 XRGB8888 + virtio-kbd" "$LOG1"
 grep -q "\[el0:/bin/hello\] Hello from unprivileged EL0 userspace!" "$LOG1"
