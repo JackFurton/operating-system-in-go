@@ -12,3 +12,5 @@ At boot, `kernel/main.go` sets `kfmt.Sink` to write each byte to both `uart.PutC
 ## VirtIO keyboard to shell injection
 
 `pkg/term` also holds a 128-byte IRQ-safe keystroke ring (`PushKey` / `PopKey`). When `5:Term` is active in `pkg/gui/desktop.go`, printable ASCII, Enter, Backspace, and Up/Down arrows (translated back to `ESC [ A` / `ESC [ B` for command history) are pushed into `term.PushKey`. `pkg/shell`'s `readKey()` polls both `uart.TryReadChar()` and `term.PopKey()`, so commands can be typed in either the serial console or the graphical window. Pressing `Tab` or `Esc` leaves the terminal view and returns to desktop app switching.
+
+![GoOS GUI Terminal Demo](demo-terminal.gif)
