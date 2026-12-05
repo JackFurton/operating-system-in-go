@@ -1,4 +1,4 @@
-# GoOS — A Bare-Metal AArch64 Operating System in Go
+# GoOS - A Bare-Metal AArch64 Operating System in Go
 
 > *"I have no idea why I just want to see what gemini 4 is capable of"* — and to learn Go and Operating Systems from the metal up.
 
