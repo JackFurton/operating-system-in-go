@@ -1,18 +1,18 @@
-# GoOS — A Bare-Metal AArch64 Operating System in Go
+# GoOS: A Bare-Metal AArch64 Operating System in Go
 
-> *"I have no idea why I just want to see what gemini 4 is capable of"* — and to learn Go and Operating Systems from the metal up.
+> *"I have no idea why I just want to see what gemini 4 is capable of"*, plus learning Go and OS internals from the metal up.
 
 ![GoOS Desktop running bare-metal on AArch64 QEMU](docs/goos-desktop.png)
 
 **GoOS** is a freestanding, 64-bit ARM (**AArch64**) operating system written from scratch in **Go** (compiled to bare metal with [TinyGo](https://tinygo.org/)) and running on QEMU's `virt` machine.
 
-No Linux kernel underneath. No C runtime. Just ~250 lines of AArch64 assembly for reset boot, EL1 exception vectors, and register context switching — and **100% pure Go** for everything else: drivers, MMU paging, preemptive scheduler, VirtIO DMA storage, persistent filesystem, interactive shell, and graphical desktop!
+No Linux kernel underneath. No C runtime. Around 250 lines of AArch64 assembly handle reset boot, EL1 exception vectors, and context switching, and Go handles the rest: UART, GICv2, timer, PMM, kernel heap, MMU paging, preemptive scheduler, VirtIO DMA storage and keyboard, GoFS, `/proc`, shell, and graphical desktop.
 
 ---
 
 ## Completed Milestones & Learning Guides
 
-Every milestone was tracked with GitHub Milestones, Issues (`#1`–`#7`), Pull Requests (`#8`–`#14`), automated QEMU integration tests, and a dedicated Go + OS learning guide in `docs/`:
+Every milestone was tracked with GitHub Milestones, Issues (`#1`-`#7`), Pull Requests (`#8`-`#14`), automated QEMU integration tests, and a Go + OS learning guide in `docs/`:
 
 | Milestone | Status | Subsystem | Learning Guide |
 | :--- | :---: | :--- | :--- |
@@ -37,24 +37,15 @@ brew install tinygo-org/tools/tinygo
 ## Quick Start
 
 ```bash
-# Build kernel ELF (build/goos.elf)
-make build
-
-# Run with graphical desktop window + live serial shell simultaneously!
-make run-gui
-
-# Run headless (serial console only)
-make run
-
-# Run full automated QEMU integration + persistence test suite
-make test
-
-# Capture a fresh screenshot of the live framebuffer desktop
-make screenshot
+make build       # build build/goos.elf
+make run-gui     # open 800x600 QEMU desktop window + live serial shell
+make run         # headless serial console
+make test        # run automated QEMU integration + 2-boot persistence tests
+make screenshot  # capture live ramfb desktop to docs/goos-desktop.png
 ```
 
 ### Desktop Controls (`make run-gui`)
-- **`1` / `2` / `3` / `4`** or **`Tab`**: Switch between **Overview**, **Snake**, **Conway's Game of Life**, and **Files Explorer**
-- **Snake**: `WASD` or Arrow keys to steer, `R` to restart
+- `1`, `2`, `3`, `4`, or `Tab`: switch between **Overview**, **Snake**, **Conway's Game of Life**, and **Files**
+- **Snake**: `WASD` or arrow keys to steer, `R` to restart
 - **Game of Life**: `Space` to randomize, `G` for Gosper Glider Gun, `P` to pause
-- **Serial Shell**: Type `help`, `ps`, `meminfo`, `ls`, `cat /proc/tasks`, `write /notes/hi.txt hello`, `demo`, `gui`, `reboot`, or `poweroff`
+- **Serial Shell**: `help`, `ps`, `meminfo`, `ls`, `cat /proc/tasks`, `write /notes/hi.txt hello`, `demo`, `gui`, `reboot`, `poweroff`

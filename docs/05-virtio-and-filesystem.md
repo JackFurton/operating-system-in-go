@@ -1,31 +1,26 @@
-# Milestone 5: VirtIO MMIO Block Storage, VFS, GoFS & `/proc`
+# Milestone 5: VirtIO MMIO Block Storage, VFS, GoFS, and `/proc`
 
-In Milestone 5, GoOS gains **persistent storage** on a real virtual hard disk (`disk.img`) via the industry-standard **VirtIO 1.2** protocol, plus a clean Go-interface **Virtual Filesystem (VFS)** mounting both our persistent on-disk **GoFS** and a live **`/proc`** pseudo-filesystem!
+Milestone 5 adds persistent disk storage via VirtIO 1.2 MMIO, a VFS mount layer, a persistent on-disk filesystem (`GoFS`), and a read-only `/proc` pseudo-filesystem.
 
----
+## VirtIO 1.2 MMIO and split virtqueues (`pkg/virtio/mmio.go`, `blk.go`)
 
-## 1. VirtIO 1.2 MMIO & Split Virtqueues (`pkg/virtio/mmio.go`, `blk.go`)
+QEMU `virt` exposes 32 VirtIO MMIO slots starting at `0x0A00_0000` (512 bytes apart). `virtio.FindDevice` scans for `MagicValue == 0x74726976` (`"virt"`), `Version >= 2`, and `DeviceID == 2` (block device).
 
-QEMU's `virt` machine provides 32 VirtIO MMIO slots starting at `0x0A00_0000` (each 512 bytes apart). Our driver discovers devices by scanning for `MagicValue == 0x74726976` (`"virt"`) and `DeviceID == 2` (Block Device).
+Data moves over DMA through three PMM-backed ring structures:
+1. Descriptor table (`VirtqDesc`): physical buffer address, byte length, and flags (`NEXT`, `WRITE`).
+2. Available ring (`VirtqAvail`): driver posts chain heads here and writes `QueueNotify`.
+3. Used ring (`VirtqUsed`): device posts completed chain IDs here after DMA finishes.
 
-### How DMA Virtqueues Work
-Instead of copying bytes through slow I/O ports, VirtIO uses three ring buffers in RAM shared directly with the virtual disk controller:
-1. **Descriptor Table (`VirtqDesc`)**: Describes DMA buffers (physical address, byte length, flags like `NEXT` and `WRITE`).
-2. **Available Ring (`VirtqAvail`)**: The OS writes descriptor chain heads here and pokes `QueueNotify`.
-3. **Used Ring (`VirtqUsed`)**: The hardware writes completed chain IDs here after DMA completes.
+Each 512-byte sector read or write submits a 3-descriptor chain:
+- Descriptor 0: 16-byte request header (`IN`/`OUT` plus 64-bit sector LBA), device-readable.
+- Descriptor 1: 512-byte sector buffer, device-writable on read or device-readable on write.
+- Descriptor 2: 1-byte status result (`0 = OK`), device-writable.
 
-Every sector read/write submits a **3-descriptor chain**:
-- Descriptor 0: 16-byte request header (`IN`/`OUT` + 64-bit sector LBA) — device reads
-- Descriptor 1: 512-byte sector payload buffer — device writes (read) or reads (write)
-- Descriptor 2: 1-byte status byte (`0 = OK`) — device writes
+`psci.DSB()` barriers ensure descriptor and buffer writes are visible in RAM before ringing `QueueNotify`.
 
-Memory barriers (`psci.DSB()`) ensure the CPU's writes to RAM are visible to the VirtIO device before ringing the doorbell (`QueueNotify`).
+## Storage and VFS interfaces (`pkg/vfs/vfs.go`)
 
----
-
-## 2. Go Interfaces for Storage & VFS (`pkg/vfs/vfs.go`)
-
-This milestone showcases one of Go's greatest superpowers — **implicit interfaces**:
+Two small Go interfaces decouple storage, filesystems, and callers:
 
 ```go
 type BlockStore interface {
@@ -45,18 +40,14 @@ type Filesystem interface {
 }
 ```
 
-Because `gofs.FS` accepts any `vfs.BlockStore`, the exact same filesystem runs unmodified on either `virtio.BlockDevice` (real persistent disk) OR `gofs.RamDisk` (in-memory fallback)! And because `vfs` routes paths to any `vfs.Filesystem`, reading `/README.txt` talks to the VirtIO disk while reading `/proc/tasks` dynamically renders live kernel scheduler state!
+`gofs.FS` runs on any `vfs.BlockStore`, so it works unchanged on either `virtio.BlockDevice` or the `gofs.RamDisk` fallback when QEMU boots without a disk image. `vfs` routes `/proc/*` to `procfs` and everything else to `gofs`.
 
----
-
-## 3. GoFS On-Disk Layout (`pkg/fs/gofs/gofs.go`)
+## GoFS on-disk layout (`pkg/fs/gofs/gofs.go`)
 
 GoFS uses 4 KiB blocks (8 sectors per block):
-- **Block 0**: Superblock (`"GOOSFS01"`, version, total blocks)
-- **Blocks 1–4**: 64 inodes (256 bytes each: type, parent inode, size, name, 16 direct block pointers -> up to 64 KiB per file)
-- **Block 5**: Free-block allocation bitmap
-- **Blocks 6+**: File data blocks
+- Block 0: superblock (`"GOOSFS01"`, version 1, total blocks, inode count)
+- Blocks 1..4: 64 inodes, 256 bytes each (type, parent inode, size, name, 16 direct block pointers, max 64 KiB per file)
+- Block 5: data block allocation bitmap
+- Blocks 6+: file data blocks
 
-Our automated test harness (`make test`) boots GoOS **twice** on the same `test_disk.img`:
-- **Boot #1**: Formats the blank disk, creates `/data/persist.txt`, powers off via PSCI.
-- **Boot #2**: Detects `"GOOSFS01"`, mounts without reformatting, and verifies `/data/persist.txt` survived the reboot byte-for-byte!
+`make test` boots QEMU twice against the same `test_disk.img`: boot 1 formats the blank disk and writes a file, and boot 2 mounts the existing superblock without reformatting and reads the file back.

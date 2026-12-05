@@ -116,7 +116,7 @@ exception_vectors:
     VECTOR_ENTRY vec_unhandled_2
     VECTOR_ENTRY vec_unhandled_3
 
-    /* Current EL with SP_ELx (EL1h — active kernel mode) */
+    /* Current EL with SP_ELx (EL1h, active kernel mode) */
     VECTOR_ENTRY vec_el1h_sync
     VECTOR_ENTRY vec_el1h_irq
     VECTOR_ENTRY vec_el1h_fiq
