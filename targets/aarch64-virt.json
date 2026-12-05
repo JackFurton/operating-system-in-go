@@ -27,7 +27,8 @@
     "--entry=_start",
     "-T", "kernel/linker.ld",
     "build/arch/boot.o",
-    "build/arch/cpu.o"
+    "build/arch/cpu.o",
+    "build/arch/vectors.o"
   ],
   "extra-files": [
     "src/runtime/asm_arm64.S"

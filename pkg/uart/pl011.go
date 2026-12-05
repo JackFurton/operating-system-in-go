@@ -5,6 +5,18 @@ package uart
 import (
 	"runtime/volatile"
 	"unsafe"
+
+	"github.com/JackFurton/operating-system-in-go/pkg/psci"
+)
+
+const rxBufSize = 256
+
+var (
+	rxBuf      [rxBufSize]byte
+	rxHead     uint32
+	rxTail     uint32
+	rxIRQCount uint64
+	rxIRQOn    bool
 )
 
 const (
@@ -128,10 +140,72 @@ func Flush() {
 func EnableRXInterrupt() {
 	reg32(regICR).Set(0x7FF)
 	reg32(regIMSC).Set(intRXIM | intRTIM)
+	rxIRQOn = true
 }
 
 // ClearInterrupts acknowledges all pending PL011 interrupts.
 func ClearInterrupts() {
 	status := reg32(regMIS).Get()
 	reg32(regICR).Set(status)
+}
+
+// HandleIRQ drains the hardware RX FIFO into the kernel ring buffer.
+func HandleIRQ() {
+	rxIRQCount++
+	for HasData() {
+		c := byte(reg32(regDR).Get() & 0xFF)
+		next := (rxHead + 1) % rxBufSize
+		if next != rxTail {
+			rxBuf[rxHead] = c
+			rxHead = next
+		}
+	}
+	ClearInterrupts()
+}
+
+// RXIRQCount returns the number of UART receive interrupts handled.
+func RXIRQCount() uint64 {
+	return rxIRQCount
+}
+
+// Buffered returns the number of unread bytes waiting in the RX ring buffer.
+func Buffered() int {
+	state := psci.SaveAndDisableIRQs()
+	n := int((rxHead + rxBufSize - rxTail) % rxBufSize)
+	psci.RestoreIRQs(state)
+	return n
+}
+
+// TryReadChar pops a byte from the RX ring buffer (or polls hardware if IRQ mode is off).
+func TryReadChar() (byte, bool) {
+	if !rxIRQOn {
+		return TryGetChar()
+	}
+	state := psci.SaveAndDisableIRQs()
+	if rxHead == rxTail {
+		// Also drain hardware FIFO in case a byte arrived before the interrupt fired.
+		if HasData() {
+			c := byte(reg32(regDR).Get() & 0xFF)
+			psci.RestoreIRQs(state)
+			return c, true
+		}
+		psci.RestoreIRQs(state)
+		return 0, false
+	}
+	c := rxBuf[rxTail]
+	rxTail = (rxTail + 1) % rxBufSize
+	psci.RestoreIRQs(state)
+	return c, true
+}
+
+// ReadChar blocks using WFI until a byte arrives over UART.
+func ReadChar() byte {
+	for {
+		if c, ok := TryReadChar(); ok {
+			return c
+		}
+		if rxIRQOn {
+			psci.WFI()
+		}
+	}
 }

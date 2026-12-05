@@ -43,9 +43,10 @@ PY
 
 cat "$LOG"
 
-# Verify expected Milestone 1 boot output.
+# Verify expected Milestone 1 + 2 boot output.
 grep -q "Welcome to GoOS" "$LOG"
 grep -q "\[boot\] Exception Level : EL1" "$LOG"
-grep -q "ALL M1 SELF-TESTS PASSED" "$LOG"
+grep -q "\[irq\]  GICv2 initialized" "$LOG"
+grep -q "ALL M2 SELF-TESTS PASSED" "$LOG"
 
-echo "[harness] SUCCESS: All Milestone 1 assertions passed!"
+echo "[harness] SUCCESS: All Milestone 2 assertions passed!"

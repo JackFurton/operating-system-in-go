@@ -1,5 +1,5 @@
 /*
- * GoOS Low-Level AArch64 CPU & PSCI Primitives
+ * GoOS Low-Level AArch64 CPU, Interrupt, Timer & PSCI Primitives
  */
 
 .section .text
@@ -40,6 +40,63 @@ armGetSystemTick:
 .type readCNTFRQ, %function
 readCNTFRQ:
     mrs     x0, cntfrq_el0
+    ret
+
+/* void writeCNTPTVAL(uint64 val) -> Set EL1 Physical Timer countdown */
+.global writeCNTPTVAL
+.type writeCNTPTVAL, %function
+writeCNTPTVAL:
+    msr     cntp_tval_el0, x0
+    isb
+    ret
+
+/* void writeCNTPCTL(uint64 val) -> Enable/disable EL1 Physical Timer */
+.global writeCNTPCTL
+.type writeCNTPCTL, %function
+writeCNTPCTL:
+    msr     cntp_ctl_el0, x0
+    isb
+    ret
+
+/* void setVBAR(uintptr addr) -> Install EL1 exception vector table */
+.global setVBAR
+.type setVBAR, %function
+setVBAR:
+    msr     vbar_el1, x0
+    isb
+    ret
+
+/* void enableIRQs(void) -> Unmask IRQ in DAIF */
+.global enableIRQs
+.type enableIRQs, %function
+enableIRQs:
+    msr     daifclr, #2
+    isb
+    ret
+
+/* void disableIRQs(void) -> Mask IRQ in DAIF */
+.global disableIRQs
+.type disableIRQs, %function
+disableIRQs:
+    msr     daifset, #2
+    isb
+    ret
+
+/* uint64 saveAndDisableIRQs(void) -> Returns previous DAIF value */
+.global saveAndDisableIRQs
+.type saveAndDisableIRQs, %function
+saveAndDisableIRQs:
+    mrs     x0, daif
+    msr     daifset, #2
+    isb
+    ret
+
+/* void restoreIRQs(uint64 daif) -> Restore DAIF interrupt mask state */
+.global restoreIRQs
+.type restoreIRQs, %function
+restoreIRQs:
+    msr     daif, x0
+    isb
     ret
 
 /* void cpuWFI(void) -> Wait For Interrupt */
