@@ -119,3 +119,41 @@ cpuDSB:
 cpuISB:
     isb
     ret
+
+/* void enableMMU(uint64 ttbr0, uint64 mair, uint64 tcr) */
+.global enableMMU
+.type enableMMU, %function
+enableMMU:
+    msr     mair_el1, x1
+    msr     tcr_el1, x2
+    msr     ttbr0_el1, x0
+    isb
+    tlbi    vmalle1
+    dsb     sy
+    isb
+
+    mrs     x3, sctlr_el1
+    orr     x3, x3, #(1 << 0)   /* M: Enable EL1&0 stage 1 MMU */
+    orr     x3, x3, #(1 << 2)   /* C: Enable Data Cache */
+    orr     x3, x3, #(1 << 12)  /* I: Enable Instruction Cache */
+    msr     sctlr_el1, x3
+    dsb     sy
+    isb
+    ret
+
+/* void flushTLB(void) -> Invalidate all EL1 TLB entries */
+.global flushTLB
+.type flushTLB, %function
+flushTLB:
+    dsb     ishst
+    tlbi    vmalle1is
+    dsb     ish
+    isb
+    ret
+
+/* uint64 readSCTLR(void) -> Read SCTLR_EL1 */
+.global readSCTLR
+.type readSCTLR, %function
+readSCTLR:
+    mrs     x0, sctlr_el1
+    ret
