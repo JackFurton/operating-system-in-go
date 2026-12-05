@@ -2,7 +2,9 @@
 
 > *"I have no idea why I just want to see what gemini 4 is capable of"*, plus learning Go and OS internals from the metal up.
 
-![GoOS Desktop running bare-metal on AArch64 QEMU](docs/goos-desktop.png)
+![GoOS Desktop Demo running bare-metal on AArch64 QEMU](docs/goos-demo.gif)
+
+*Live recording captured directly from QEMU's `ramfb` framebuffer (`make demo-gif`): spawning tasks and creating `/notes` in the serial shell while driving Overview, Snake, Conway's Game of Life, and the GoFS / `/proc` File Explorer over `virtio-keyboard-device`.*
 
 **GoOS** is a freestanding, 64-bit ARM (**AArch64**) operating system written from scratch in **Go** (compiled to bare metal with [TinyGo](https://tinygo.org/)) and running on QEMU's `virt` machine.
 
@@ -42,6 +44,7 @@ make run-gui     # open 800x600 QEMU desktop window + live serial shell
 make run         # headless serial console
 make test        # run automated QEMU integration + 2-boot persistence tests
 make screenshot  # capture live ramfb desktop to docs/goos-desktop.png
+make demo-gif    # record animated multi-app demo GIF to docs/goos-demo.gif
 ```
 
 ### Desktop Controls (`make run-gui`)
