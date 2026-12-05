@@ -13,6 +13,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/net"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
+	"github.com/JackFurton/operating-system-in-go/pkg/script"
 	"github.com/JackFurton/operating-system-in-go/pkg/shell"
 	"github.com/JackFurton/operating-system-in-go/pkg/smp"
 	"github.com/JackFurton/operating-system-in-go/pkg/term"
@@ -27,7 +28,7 @@ import (
 
 const (
 	osName    = "GoOS"
-	osVersion = "0.11.0"
+	osVersion = "1.0.0"
 )
 
 func main() {
@@ -111,6 +112,7 @@ func main() {
 	// M8: EL0 userspace syscall handler & bundled ELF64 binaries in /bin.
 	user.Init()
 	userbin.Install()
+	script.InstallStarterScripts()
 	kfmt.Println("[user] EL0 userspace & ELF64 loader ready (/bin/hello, /bin/fib, /bin/fault)")
 
 	// M10: VirtIO-Net + pure-Go Ethernet/ARP/IPv4/ICMP/TCP + HTTP server on :80.
