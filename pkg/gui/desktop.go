@@ -9,6 +9,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
+	"github.com/JackFurton/operating-system-in-go/pkg/term"
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 	"github.com/JackFurton/operating-system-in-go/pkg/trap"
 	"github.com/JackFurton/operating-system-in-go/pkg/uart"
@@ -21,7 +22,8 @@ const (
 	appSnake    = 1
 	appLife     = 2
 	appFiles    = 3
-	numApps     = 4
+	appTerm     = 4
+	numApps     = 5
 
 	// Catppuccin-inspired dark theme palette.
 	colBgTop     uint32 = 0x111528
@@ -82,6 +84,9 @@ type Desktop struct {
 
 	// Files view selection.
 	fileTab int
+
+	// Scratch buffer for GUI terminal snapshots (avoids heap churn per frame).
+	termSnap [term.Rows][term.Cols]term.Cell
 }
 
 // New creates a new GoOS Desktop over an initialized framebuffer & optional VirtIO keyboard.
@@ -131,13 +136,17 @@ func (d *Desktop) RenderFrame() {
 		d.drawLife()
 	case appFiles:
 		d.drawFiles()
+	case appTerm:
+		d.drawTerminal()
 	}
 
 	// 4. Bottom hint strip.
 	c.FillRectAlpha(0, c.Height-22, c.Width, 22, 0x11111B, 190)
-	hint := "Keys: [1] Overview  [2] Snake  [3] Life  [4] Files  [Tab] Next App"
-	if d.serialFocus {
-		hint += "  [Q/Esc] Back to Shell"
+	hint := "Keys: [1] Overview  [2] Snake  [3] Life  [4] Files  [5] Term  [Tab] Next"
+	if d.activeApp == appTerm {
+		hint = "GUI Terminal: type shell commands directly (Enter to run, Tab/Esc to switch app)"
+	} else if d.serialFocus {
+		hint += "  [Q/Esc] Shell"
 	}
 	c.DrawText(14, c.Height-15, hint, colSubtext, 1)
 
@@ -205,6 +214,36 @@ func (d *Desktop) RunInteractiveSerial() {
 }
 
 func (d *Desktop) handleKey(k int) {
+	if k == virtio.KeyTab {
+		d.activeApp = (d.activeApp + 1) % numApps
+		return
+	}
+
+	// In Terminal view, route typing directly to the GoOS shell; Esc leaves Terminal.
+	if d.activeApp == appTerm {
+		switch k {
+		case virtio.KeyEsc:
+			d.activeApp = appOverview
+		case virtio.KeyUp:
+			term.PushKey(0x1B)
+			term.PushKey('[')
+			term.PushKey('A')
+		case virtio.KeyDown:
+			term.PushKey(0x1B)
+			term.PushKey('[')
+			term.PushKey('B')
+		case virtio.KeyEnter:
+			term.PushKey('\n')
+		case virtio.KeyBackspace:
+			term.PushKey(0x08)
+		default:
+			if k >= 0x20 && k < 0x7F {
+				term.PushKey(byte(k))
+			}
+		}
+		return
+	}
+
 	switch k {
 	case '1':
 		d.activeApp = appOverview
@@ -218,8 +257,8 @@ func (d *Desktop) handleKey(k int) {
 	case '4':
 		d.activeApp = appFiles
 		return
-	case virtio.KeyTab:
-		d.activeApp = (d.activeApp + 1) % numApps
+	case '5':
+		d.activeApp = appTerm
 		return
 	}
 
@@ -289,18 +328,18 @@ func (d *Desktop) drawTopBar() {
 	c.DrawText(20, 14, "GoOS AArch64", 0x11111B, 1)
 
 	// App tabs
-	tabs := [numApps]string{"1:Overview", "2:Snake", "3:Life", "4:Files"}
-	tx := 130
+	tabs := [numApps]string{"1:Overview", "2:Snake", "3:Life", "4:Files", "5:Term"}
+	tx := 124
 	for i := 0; i < numApps; i++ {
-		w := len(tabs[i])*8 + 18
+		w := len(tabs[i])*8 + 14
 		if i == d.activeApp {
 			c.FillRoundedRect(tx, 6, w, 24, 6, colSurface2)
 			c.DrawRect(tx, 6, w, 24, colCyan)
-			c.DrawText(tx+9, 14, tabs[i], colCyan, 1)
+			c.DrawText(tx+7, 14, tabs[i], colCyan, 1)
 		} else {
-			c.DrawText(tx+9, 14, tabs[i], colSubtext, 1)
+			c.DrawText(tx+7, 14, tabs[i], colSubtext, 1)
 		}
-		tx += w + 8
+		tx += w + 6
 	}
 
 	// Right-side live RAM % and uptime clock
@@ -736,6 +775,39 @@ func (d *Desktop) drawFiles() {
 			ly += 14
 			lineStart = i + 1
 		}
+	}
+}
+
+// --- App 5: Built-in GUI Terminal ---
+
+func (d *Desktop) drawTerminal() {
+	c := d.Canvas
+	wx, wy, ww, wh := 24, 46, 752, 520
+	c.DrawWindow(wx, wy, ww, wh, "GoOS Terminal  (live shell mirror + VirtIO keyboard)", colCyan)
+
+	px, py, pw, ph := wx+12, wy+38, ww-24, wh-48
+	c.FillRect(px, py, pw, ph, 0x11111B)
+	c.DrawRect(px, py, pw, ph, colSurface2)
+
+	curRow, curCol := term.Snapshot(&d.termSnap)
+	for r := 0; r < term.Rows; r++ {
+		ry := py + 8 + r*15
+		if ry+10 >= py+ph {
+			break
+		}
+		for col := 0; col < term.Cols; col++ {
+			cell := d.termSnap[r][col]
+			if cell.Ch != 0 && cell.Ch != ' ' {
+				c.DrawChar(px+10+col*8, ry, cell.Ch, cell.FG, 1)
+			}
+		}
+	}
+
+	// Blinking block cursor
+	if (d.frameCount/4)%2 == 0 && curRow >= 0 && curRow < term.Rows && curCol >= 0 && curCol < term.Cols {
+		cx := px + 10 + curCol*8
+		cy := py + 8 + curRow*15
+		c.FillRect(cx, cy, 8, 10, colTeal)
 	}
 }
 

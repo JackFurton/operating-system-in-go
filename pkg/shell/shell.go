@@ -9,6 +9,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
+	"github.com/JackFurton/operating-system-in-go/pkg/term"
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 	"github.com/JackFurton/operating-system-in-go/pkg/trap"
 	"github.com/JackFurton/operating-system-in-go/pkg/uart"
@@ -84,6 +85,9 @@ func (s *Shell) recordHistory(line string) {
 func readKey() byte {
 	for {
 		if c, ok := uart.TryReadChar(); ok {
+			return c
+		}
+		if c, ok := term.PopKey(); ok {
 			return c
 		}
 		sched.Yield()

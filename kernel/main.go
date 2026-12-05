@@ -13,6 +13,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
 	"github.com/JackFurton/operating-system-in-go/pkg/shell"
+	"github.com/JackFurton/operating-system-in-go/pkg/term"
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 	"github.com/JackFurton/operating-system-in-go/pkg/trap"
 	"github.com/JackFurton/operating-system-in-go/pkg/uart"
@@ -24,11 +25,15 @@ import (
 
 const (
 	osName    = "GoOS"
-	osVersion = "0.8.0"
+	osVersion = "0.9.0"
 )
 
 func main() {
 	uart.Init()
+	kfmt.Sink = func(c byte) {
+		uart.PutChar(c)
+		term.WriteChar(c)
+	}
 
 	kfmt.Println("")
 	kfmt.Println("  ____        ___  ____  ")
