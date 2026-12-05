@@ -1,0 +1,8 @@
+build/
+*.elf
+*.bin
+*.img
+*.ppm
+*.png
+*.log
+.DS_Store

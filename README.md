@@ -1,0 +1,51 @@
+# GoOS — A Bare-Metal AArch64 Operating System in Go
+
+> *"I have no idea why I just want to see what gemini 4 is capable of"* — and to learn Go and Operating Systems from the metal up.
+
+**GoOS** is a freestanding, 64-bit ARM (**AArch64**) operating system written from scratch in **Go** (compiled to bare metal with [TinyGo](https://tinygo.org/)) and running on QEMU's `virt` machine.
+
+No Linux kernel underneath. No C runtime. Just a tiny AArch64 assembly stub that sets up the stack and jumps straight into Go.
+
+---
+
+## Roadmap & Milestones
+
+Every milestone is tracked with GitHub Milestones, Issues, Pull Requests, automated QEMU integration tests, and a dedicated learning guide in `docs/`:
+
+| Milestone | Subsystem | Learning Guide |
+| :--- | :--- | :--- |
+| **M1** | Bare-metal AArch64 boot, PL011 UART, zero-alloc `kfmt`, PSCI power control | [`docs/01-boot-and-uart.md`](docs/01-boot-and-uart.md) |
+| **M2** | EL1 Exception Vectors, GICv2 interrupt controller, ARM Generic Timer (100 Hz), UART RX IRQ | [`docs/02-exceptions-and-timer.md`](docs/02-exceptions-and-timer.md) |
+| **M3** | Physical Page Frame Allocator (PMM), Kernel Heap, AArch64 MMU Page Tables | [`docs/03-memory-and-mmu.md`](docs/03-memory-and-mmu.md) |
+| **M4** | Context Switching, Preemptive Round-Robin Scheduler, Sleep/Yield, Kernel IPC | [`docs/04-preemptive-scheduler.md`](docs/04-preemptive-scheduler.md) |
+| **M5** | VirtIO MMIO Block Driver, VFS Interface, Persistent GoFS & `/proc` | [`docs/05-virtio-and-filesystem.md`](docs/05-virtio-and-filesystem.md) |
+| **M6** | Interactive Shell with line editing, command history, and system utilities | [`docs/06-shell-and-vfs.md`](docs/06-shell-and-vfs.md) |
+| **M7** | Graphical Framebuffer (`ramfb`), VirtIO Keyboard, 2D Graphics Engine, Desktop & Mini Apps | [`docs/07-framebuffer-and-gui.md`](docs/07-framebuffer-and-gui.md) |
+
+---
+
+## Prerequisites (macOS Apple Silicon)
+
+```bash
+brew install qemu lld
+brew tap tinygo-org/tools
+brew install tinygo-org/tools/tinygo
+```
+
+## Quick Start
+
+```bash
+# Build kernel ELF
+make build
+
+# Run headless (serial console)
+make run
+
+# Run with graphical desktop window (Milestone 7+)
+make run-gui
+
+# Run automated QEMU integration test suite
+make test
+```
+
+*(Press `Ctrl-A` then `X` to exit QEMU in headless mode, or type `poweroff` in the GoOS shell.)*
