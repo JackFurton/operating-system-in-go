@@ -26,7 +26,11 @@ QEMU_BASE_FLAGS := \
 	-drive if=none,file=$(DISK_IMG),format=raw,id=hd0 \
 	-device virtio-blk-device,drive=hd0
 
-.PHONY: all build disk run test clean
+QEMU_GUI_FLAGS := \
+	-device ramfb \
+	-device virtio-keyboard-device
+
+.PHONY: all build disk run run-gui screenshot test clean
 
 all: build
 
@@ -46,6 +50,12 @@ build: $(ASM_OBJS)
 
 run: build $(DISK_IMG)
 	$(QEMU) $(QEMU_BASE_FLAGS) -nographic -kernel $(KERNEL_ELF)
+
+run-gui: build $(DISK_IMG)
+	$(QEMU) $(QEMU_BASE_FLAGS) $(QEMU_GUI_FLAGS) -display cocoa -serial stdio -kernel $(KERNEL_ELF)
+
+screenshot: build $(DISK_IMG)
+	./scripts/capture_screenshot.sh $(KERNEL_ELF) $(DISK_IMG) docs/goos-desktop.png
 
 test: build
 	./scripts/test_qemu.sh $(KERNEL_ELF)
