@@ -14,6 +14,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
 	"github.com/JackFurton/operating-system-in-go/pkg/shell"
+	"github.com/JackFurton/operating-system-in-go/pkg/smp"
 	"github.com/JackFurton/operating-system-in-go/pkg/term"
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 	"github.com/JackFurton/operating-system-in-go/pkg/trap"
@@ -26,7 +27,7 @@ import (
 
 const (
 	osName    = "GoOS"
-	osVersion = "0.10.0"
+	osVersion = "0.11.0"
 )
 
 func main() {
@@ -76,6 +77,10 @@ func main() {
 
 	kfmt.Printf("[mm]   PMM=%u MiB | Heap=%u KiB | MMU=%t\n",
 		(mm.Stats().TotalPages*4)/1024, mm.GetHeapStats().TotalBytes/1024, mm.MMUEnabled())
+
+	// M11: Wake secondary Cortex-A53 cores via ARM PSCI CPU_ON.
+	onlineCores := smp.Init()
+	kfmt.Printf("[smp]  %d/%d Cortex-A53 cores online (PSCI CPU_ON, shared MMU)\n", onlineCores, smp.MaxCores)
 
 	// M5: VirtIO Block Device + GoFS + /proc VFS.
 	var store vfs.BlockStore
