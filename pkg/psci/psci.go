@@ -32,6 +32,18 @@ func cpuDSB()
 //export cpuISB
 func cpuISB()
 
+//export enableIRQs
+func enableIRQs()
+
+//export disableIRQs
+func disableIRQs()
+
+//export saveAndDisableIRQs
+func saveAndDisableIRQs() uint64
+
+//export restoreIRQs
+func restoreIRQs(daif uint64)
+
 // Shutdown powers off the virtual machine via PSCI SYSTEM_OFF.
 func Shutdown() {
 	psciCall(fnSystemOff, 0, 0, 0)
@@ -68,3 +80,15 @@ func DSB() { cpuDSB() }
 
 // ISB executes an Instruction Synchronization Barrier.
 func ISB() { cpuISB() }
+
+// EnableIRQs unmasks IRQ delivery to the CPU.
+func EnableIRQs() { enableIRQs() }
+
+// DisableIRQs masks IRQ delivery to the CPU.
+func DisableIRQs() { disableIRQs() }
+
+// SaveAndDisableIRQs masks IRQs and returns the prior DAIF state for RestoreIRQs.
+func SaveAndDisableIRQs() uint64 { return saveAndDisableIRQs() }
+
+// RestoreIRQs restores the DAIF interrupt mask saved by SaveAndDisableIRQs.
+func RestoreIRQs(state uint64) { restoreIRQs(state) }
