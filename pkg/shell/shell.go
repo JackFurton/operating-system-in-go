@@ -7,6 +7,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/kfmt"
 	"github.com/JackFurton/operating-system-in-go/pkg/ksync"
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
+	"github.com/JackFurton/operating-system-in-go/pkg/net"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
 	"github.com/JackFurton/operating-system-in-go/pkg/term"
@@ -217,6 +218,10 @@ func (s *Shell) Execute(line string) {
 		s.cmdDemo()
 	case "exec":
 		s.cmdExec(args[1:])
+	case "ifconfig":
+		s.cmdIfconfig()
+	case "ping":
+		s.cmdPing(args[1:])
 	case "clear":
 		kfmt.Print("\x1b[2J\x1b[H")
 	case "gui":
@@ -262,6 +267,8 @@ func (s *Shell) cmdHelp() {
 	kfmt.Println("    spawn [name]          Spawn a background demo worker task")
 	kfmt.Println("    demo                  Run live multitasking, IPC & MMU showcase")
 	kfmt.Println("    exec <bin>            Load and run an ELF64 binary in EL0 userspace")
+	kfmt.Println("    ifconfig              Show VirtIO-Net IP, MAC, and HTTP server stats")
+	kfmt.Println("    ping [ip]             Send ICMP Echo requests (default 10.0.2.2)")
 	kfmt.Println("    gui                   Launch graphical framebuffer desktop")
 	kfmt.Println("    clear                 Clear terminal screen")
 	kfmt.Println("    reboot / poweroff     Reset or shut down VM via ARM PSCI")
@@ -542,6 +549,84 @@ func (s *Shell) cmdExec(args []string) {
 		return
 	}
 	kfmt.Printf("[exec] %s exited with status %d\n", target, code)
+}
+
+func (s *Shell) cmdIfconfig() {
+	ns := net.Default()
+	if ns == nil {
+		kfmt.Println("ifconfig: no VirtIO network device attached")
+		return
+	}
+	mac := ns.Dev.MAC()
+	rx, tx := ns.Dev.Stats()
+	kfmt.Printf("eth0: flags=UP,RUNNING mtu=1500\n")
+	kfmt.Printf("      inet  %u.%u.%u.%u  netmask 255.255.255.0  gw %u.%u.%u.%u\n",
+		net.LocalIP[0], net.LocalIP[1], net.LocalIP[2], net.LocalIP[3],
+		net.GatewayIP[0], net.GatewayIP[1], net.GatewayIP[2], net.GatewayIP[3])
+	kfmt.Printf("      ether %02x:%02x:%02x:%02x:%02x:%02x  slot=%d\n",
+		mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], ns.Dev.Slot())
+	kfmt.Printf("      rx_pkts=%u  tx_pkts=%u  http_reqs=%u (listening on :80)\n",
+		rx, tx, ns.HTTPRequests())
+}
+
+func (s *Shell) cmdPing(args []string) {
+	ns := net.Default()
+	if ns == nil {
+		kfmt.Println("ping: no VirtIO network device attached")
+		return
+	}
+	target := net.GatewayIP
+	if len(args) > 0 {
+		if ip, ok := parseIPv4(args[0]); ok {
+			target = ip
+		} else {
+			kfmt.Printf("ping: invalid IPv4 address: %s\n", args[0])
+			return
+		}
+	}
+	kfmt.Printf("PING %u.%u.%u.%u: 64 data bytes\n", target[0], target[1], target[2], target[3])
+	sent, recv := 0, 0
+	for seq := uint16(1); seq <= 3; seq++ {
+		sent++
+		rtt, ok := ns.Ping(target, seq)
+		if ok {
+			recv++
+			kfmt.Printf("64 bytes from %u.%u.%u.%u: icmp_seq=%u time=%u ms\n",
+				target[0], target[1], target[2], target[3], seq, rtt)
+		} else {
+			kfmt.Printf("Request timeout for icmp_seq=%u\n", seq)
+		}
+		if seq < 3 {
+			sched.SleepMs(100)
+		}
+	}
+	kfmt.Printf("--- %u.%u.%u.%u ping statistics: %d transmitted, %d received ---\n",
+		target[0], target[1], target[2], target[3], sent, recv)
+}
+
+func parseIPv4(s string) ([4]byte, bool) {
+	var out [4]byte
+	part := 0
+	val := 0
+	digits := 0
+	for i := 0; i <= len(s); i++ {
+		if i == len(s) || s[i] == '.' {
+			if digits == 0 || val > 255 || part >= 4 {
+				return out, false
+			}
+			out[part] = byte(val)
+			part++
+			val = 0
+			digits = 0
+			continue
+		}
+		if s[i] < '0' || s[i] > '9' {
+			return out, false
+		}
+		val = val*10 + int(s[i]-'0')
+		digits++
+	}
+	return out, part == 4
 }
 
 func splitFields(s string) []string {
