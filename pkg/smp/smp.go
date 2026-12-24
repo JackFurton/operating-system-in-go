@@ -33,12 +33,6 @@ var smpMAIR uint64
 //go:extern smpTCR
 var smpTCR uint64
 
-//export hwSpinLock
-func hwSpinLock(lock *uint32)
-
-//export hwSpinUnlock
-func hwSpinUnlock(lock *uint32)
-
 //export hwAtomicAdd64
 func hwAtomicAdd64(ptr *uint64, delta uint64) uint64
 
@@ -154,9 +148,9 @@ func goosSecondaryMain(coreID uint64) {
 		cores[coreID].JobsDone++
 
 		// Exercise ARMv8 hardware spinlock across all 4 cores simultaneously.
-		hwSpinLock(&benchLock)
+		mm.RawSpinLock(&benchLock)
 		benchTotal += cnt
-		hwSpinUnlock(&benchLock)
+		mm.RawSpinUnlock(&benchLock)
 
 		psci.DSB()
 		doneReg.Set(ep)
@@ -198,9 +192,11 @@ func RunPrimeBench(limit uint64) (totalPrimes uint64, elapsedMs uint64, activeCo
 		return 0, 0, 0
 	}
 
-	hwSpinLock(&benchLock)
+	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&benchLock)
 	benchTotal = 0
-	hwSpinUnlock(&benchLock)
+	mm.RawSpinUnlock(&benchLock)
+	psci.RestoreIRQs(state)
 
 	chunk := limit / uint64(activeCores)
 	var epoch uint32 = work[0].epoch + 1
@@ -230,9 +226,11 @@ func RunPrimeBench(limit uint64) (totalPrimes uint64, elapsedMs uint64, activeCo
 	cnt0 := countPrimesRange(2, hi0)
 	cores[0].LastPrimes = cnt0
 	cores[0].JobsDone++
-	hwSpinLock(&benchLock)
+	state = psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&benchLock)
 	benchTotal += cnt0
-	hwSpinUnlock(&benchLock)
+	mm.RawSpinUnlock(&benchLock)
+	psci.RestoreIRQs(state)
 
 	// Wait for all secondary cores to finish.
 	for idx := 1; idx < activeCores; idx++ {

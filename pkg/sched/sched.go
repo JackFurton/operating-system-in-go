@@ -1,8 +1,10 @@
 // Package sched implements GoOS's preemptive round-robin kernel task scheduler.
 //
 // Each task gets its own 64 KiB kernel stack allocated from the PMM and runs in
-// EL1. The ARM Generic Timer (100 Hz) drives preemptive time-slicing via
-// trap.SetPostIRQHook, while tasks can also cooperatively Yield() or SleepMs().
+// EL1 (or transitions into an isolated EL0 user address space via TTBR0_EL1).
+// The ARM Generic Timer (100 Hz) drives preemptive time-slicing via
+// trap.SetPostIRQHook, while tasks can also cooperatively Yield(), SleepMs(),
+// or block on scheduler wait queues without spin-yielding.
 package sched
 
 import (
@@ -15,10 +17,10 @@ import (
 )
 
 const (
-	MaxTasks        = 32
-	TaskStackPages  = 16 // 16 * 4 KiB = 64 KiB per kernel task stack
-	TaskStackBytes  = uintptr(TaskStackPages) * mm.PageSize
-	TimeSliceTicks  = 2 // 20 ms per time quantum at 100 Hz
+	MaxTasks       = 32
+	TaskStackPages = 16 // 16 * 4 KiB = 64 KiB per kernel task stack
+	TaskStackBytes = uintptr(TaskStackPages) * mm.PageSize
+	TimeSliceTicks = 2 // 20 ms per time quantum at 100 Hz
 )
 
 // TaskState describes a task's lifecycle state.
@@ -30,6 +32,7 @@ const (
 	StateRunning
 	StateSleeping
 	StateDead
+	StateBlocked
 )
 
 func (s TaskState) String() string {
@@ -40,6 +43,8 @@ func (s TaskState) String() string {
 		return "RUNNING"
 	case StateSleeping:
 		return "SLEEPING"
+	case StateBlocked:
+		return "BLOCKED"
 	case StateDead:
 		return "DEAD"
 	default:
@@ -56,7 +61,7 @@ type Context struct {
 	X27, X28 uint64
 	FP, LR   uint64
 	SP       uint64
-	_pad     uint64
+	SP_EL0   uint64
 	D8, D9   uint64
 	D10, D11 uint64
 	D12, D13 uint64
@@ -75,16 +80,23 @@ type TaskInfo struct {
 }
 
 type task struct {
-	id         uint32
-	name       string
-	state      TaskState
-	ctx        Context
-	fn         func()
-	stackBase  uintptr // 0 for boot task (uses linker boot stack)
-	wakeTick   uint64
-	ticksRun   uint64
-	switches   uint64
-	isIdle     bool
+	id        uint32
+	name      string
+	state     TaskState
+	ctx       Context
+	fn        func()
+	fnArg     func(uintptr)
+	arg       uintptr
+	stackBase uintptr // 0 for boot task (uses linker boot stack)
+	ttbr0     uint64  // 0 = kernel root page table; non-zero = per-process EL0 L1 table
+	waitChan  uintptr
+	wakeTick  uint64
+	ticksRun  uint64
+	switches  uint64
+	exitCode    int64
+	killed      bool
+	isIdle      bool
+	userManaged bool // true for EL0 process tasks that own a TTBR0 table & teardown path
 }
 
 //export contextSwitch
@@ -95,18 +107,22 @@ var taskTrampolineSym [0]byte
 
 var (
 	tasks          [MaxTasks]task
+	tasksSnapRing  [4][MaxTasks]TaskInfo
+	tasksSnapIdx   uint32
 	currentIdx     int
 	nextTID        uint32 = 1
 	sliceRemaining uint64 = TimeSliceTicks
 	needResched    bool
 	totalSwitches  uint64
 	initialized    bool
+	schedLock      uint32
 )
 
 // Init converts the currently executing boot flow into Task 1 ("kernel") and
 // spawns the idle task (Task 2, "idle"), then hooks timer & post-IRQ preemption.
 func Init() {
 	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
 
 	for i := range tasks {
 		tasks[i] = task{}
@@ -124,11 +140,12 @@ func Init() {
 	initialized = true
 
 	// Slot 1: idle task runs WFI whenever no other task is runnable.
-	spawnLocked("idle", idleLoop, true)
+	spawnLocked("idle", idleLoop, nil, 0, 0, false, true)
 
 	timer.SetTickHook(onTimerTick)
 	trap.SetPostIRQHook(onPostIRQ)
 
+	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
 }
 
@@ -143,12 +160,36 @@ func idleLoop() {
 // Returns the task ID (or 0 if the task table or memory is full).
 func Spawn(name string, fn func()) uint32 {
 	state := psci.SaveAndDisableIRQs()
-	id := spawnLocked(name, fn, false)
+	mm.RawSpinLock(&schedLock)
+	id := spawnLocked(name, fn, nil, 0, 0, false, false)
+	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
 	return id
 }
 
-func spawnLocked(name string, fn func(), isIdle bool) uint32 {
+// SpawnArg creates a new runnable kernel task passing an opaque uintptr argument
+// without allocating a closure on the Go heap.
+func SpawnArg(name string, fn func(uintptr), arg uintptr) uint32 {
+	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
+	id := spawnLocked(name, nil, fn, arg, 0, false, false)
+	mm.RawSpinUnlock(&schedLock)
+	psci.RestoreIRQs(state)
+	return id
+}
+
+// SpawnArgWithTTBR0 creates a new runnable user-managed task bound at birth to
+// a per-process EL0 L1 page table so Kill() always lets the task run its teardown.
+func SpawnArgWithTTBR0(name string, fn func(uintptr), arg uintptr, ttbr0 uint64) uint32 {
+	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
+	id := spawnLocked(name, nil, fn, arg, ttbr0, true, false)
+	mm.RawSpinUnlock(&schedLock)
+	psci.RestoreIRQs(state)
+	return id
+}
+
+func spawnLocked(name string, fn func(), fnArg func(uintptr), arg uintptr, ttbr0 uint64, userManaged bool, isIdle bool) uint32 {
 	reapDeadLocked()
 
 	slot := -1
@@ -172,12 +213,16 @@ func spawnLocked(name string, fn func(), isIdle bool) uint32 {
 	nextTID++
 
 	tasks[slot] = task{
-		id:        id,
-		name:      name,
-		state:     StateReady,
-		fn:        fn,
-		stackBase: stackBase,
-		isIdle:    isIdle,
+		id:          id,
+		name:        name,
+		state:       StateReady,
+		fn:          fn,
+		fnArg:       fnArg,
+		arg:         arg,
+		stackBase:   stackBase,
+		ttbr0:       ttbr0,
+		userManaged: userManaged,
+		isIdle:      isIdle,
 		ctx: Context{
 			SP: uint64(stackTop),
 			LR: uint64(uintptr(unsafe.Pointer(&taskTrampolineSym))),
@@ -203,15 +248,28 @@ func reapDeadLocked() {
 //export goosTaskEntry
 func goosTaskEntry() {
 	fn := tasks[currentIdx].fn
+	fnArg := tasks[currentIdx].fnArg
+	arg := tasks[currentIdx].arg
 	if fn != nil {
 		fn()
+	} else if fnArg != nil {
+		fnArg(arg)
 	}
 	Exit()
 }
 
-// Exit terminates the calling task and immediately schedules another task.
+// Exit terminates the calling task with status 0 and schedules another task.
 func Exit() {
+	ExitWithCode(0)
+}
+
+// ExitWithCode terminates the calling task with the given exit status.
+func ExitWithCode(code int64) {
 	psci.DisableIRQs()
+	mm.RawSpinLock(&schedLock)
+	tasks[currentIdx].exitCode = code
+	tasks[currentIdx].ttbr0 = 0
+	tasks[currentIdx].waitChan = 0
 	tasks[currentIdx].state = StateDead
 	scheduleLocked()
 	// Unreachable.
@@ -226,6 +284,7 @@ func Yield() {
 		return
 	}
 	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
 	if tasks[currentIdx].state == StateRunning {
 		tasks[currentIdx].state = StateReady
 	}
@@ -249,10 +308,164 @@ func SleepMs(ms uint64) {
 	}
 
 	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
 	tasks[currentIdx].wakeTick = timer.Ticks() + ticks
 	tasks[currentIdx].state = StateSleeping
 	scheduleLocked()
 	psci.RestoreIRQs(state)
+}
+
+// BlockCurrent puts the calling task into StateBlocked waiting on key until
+// WakeOne(key) or WakeAll(key) marks it runnable again.
+func BlockCurrent(key uintptr) {
+	if !initialized || key == 0 {
+		return
+	}
+	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
+	tasks[currentIdx].waitChan = key
+	tasks[currentIdx].state = StateBlocked
+	scheduleLocked()
+	psci.RestoreIRQs(state)
+}
+
+// BlockUnlock atomically marks the current task blocked on key while releasing
+// lockWord under schedLock protection, preventing lost-wakeup races.
+// Caller MUST enter with IRQs masked and lockWord held; IRQs remain masked on return.
+func BlockUnlock(key uintptr, lockWord *uint32) {
+	if !initialized || key == 0 {
+		if lockWord != nil {
+			mm.RawSpinUnlock(lockWord)
+		}
+		return
+	}
+	mm.RawSpinLock(&schedLock)
+	tasks[currentIdx].waitChan = key
+	tasks[currentIdx].state = StateBlocked
+	if lockWord != nil {
+		mm.RawSpinUnlock(lockWord)
+	}
+	scheduleLocked()
+}
+
+// WakeOne transitions a single task blocked on key back to StateReady.
+func WakeOne(key uintptr) bool {
+	if !initialized || key == 0 {
+		return false
+	}
+	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
+	woken := false
+	for i := 0; i < MaxTasks; i++ {
+		if tasks[i].state == StateBlocked && tasks[i].waitChan == key {
+			tasks[i].waitChan = 0
+			tasks[i].state = StateReady
+			woken = true
+			break
+		}
+	}
+	if woken && tasks[currentIdx].isIdle {
+		needResched = true
+	}
+	mm.RawSpinUnlock(&schedLock)
+	psci.RestoreIRQs(state)
+	return woken
+}
+
+// WakeAll transitions every task blocked on key back to StateReady.
+func WakeAll(key uintptr) int {
+	if !initialized || key == 0 {
+		return 0
+	}
+	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
+	woken := 0
+	for i := 0; i < MaxTasks; i++ {
+		if tasks[i].state == StateBlocked && tasks[i].waitChan == key {
+			tasks[i].waitChan = 0
+			tasks[i].state = StateReady
+			woken++
+		}
+	}
+	if woken > 0 && tasks[currentIdx].isIdle {
+		needResched = true
+	}
+	mm.RawSpinUnlock(&schedLock)
+	psci.RestoreIRQs(state)
+	return woken
+}
+
+// SetCurrentTTBR0 binds the current task to a per-process EL0 L1 page table
+// (or 0 to revert to the kernel root table) and switches hardware TTBR0_EL1.
+func SetCurrentTTBR0(ttbr0 uint64) {
+	if !initialized {
+		return
+	}
+	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
+	tasks[currentIdx].ttbr0 = ttbr0
+	target := uintptr(ttbr0)
+	if target == 0 {
+		target = mm.RootTableAddr()
+	}
+	mm.RawSpinUnlock(&schedLock)
+	mm.SwitchTTBR0(target)
+	psci.RestoreIRQs(state)
+}
+
+// Kill terminates (or marks killed for clean EL0 teardown) the task with the given TID.
+// Refuses to kill the kernel boot task (slot 0) or the idle task.
+func Kill(tid uint32) bool {
+	if !initialized || tid == 0 {
+		return false
+	}
+	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
+	for i := 0; i < MaxTasks; i++ {
+		if tasks[i].id != tid || tasks[i].state == StateUnused || tasks[i].state == StateDead {
+			continue
+		}
+		if i == 0 || tasks[i].isIdle {
+			mm.RawSpinUnlock(&schedLock)
+			psci.RestoreIRQs(state)
+			return false
+		}
+		tasks[i].killed = true
+		tasks[i].exitCode = -9
+
+		if tasks[i].userManaged {
+			// User process task: keep runnable so its start/trap/teardown path
+			// frees its user page table and wakes WaitPID without leaking pages.
+			if tasks[i].state == StateSleeping || tasks[i].state == StateBlocked {
+				tasks[i].waitChan = 0
+				tasks[i].state = StateReady
+			}
+			mm.RawSpinUnlock(&schedLock)
+			psci.RestoreIRQs(state)
+			return true
+		}
+
+		tasks[i].waitChan = 0
+		tasks[i].state = StateDead
+		if i == currentIdx {
+			scheduleLocked()
+		} else {
+			mm.RawSpinUnlock(&schedLock)
+		}
+		psci.RestoreIRQs(state)
+		return true
+	}
+	mm.RawSpinUnlock(&schedLock)
+	psci.RestoreIRQs(state)
+	return false
+}
+
+// IsKilled reports whether the current task has been marked for termination via Kill().
+func IsKilled() bool {
+	if !initialized {
+		return false
+	}
+	return tasks[currentIdx].killed
 }
 
 // CurrentID returns the TID of the currently running task.
@@ -269,10 +482,15 @@ func TotalSwitches() uint64 {
 }
 
 // Tasks returns a snapshot of all active tasks for `ps` and `/proc/tasks`.
+// Uses a rotating fixed buffer ring to avoid leaking-heap allocations on hot paths.
 func Tasks() []TaskInfo {
 	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
 	reapDeadLocked()
-	var out []TaskInfo
+
+	bufIdx := tasksSnapIdx & 3
+	tasksSnapIdx++
+	n := 0
 	for i := 0; i < MaxTasks; i++ {
 		t := &tasks[i]
 		if t.state == StateUnused {
@@ -282,7 +500,7 @@ func Tasks() []TaskInfo {
 		if t.stackBase == 0 {
 			sb = 256 * 1024
 		}
-		out = append(out, TaskInfo{
+		tasksSnapRing[bufIdx][n] = TaskInfo{
 			ID:         t.id,
 			Name:       t.name,
 			State:      t.state,
@@ -290,10 +508,12 @@ func Tasks() []TaskInfo {
 			Switches:   t.switches,
 			StackBase:  t.stackBase,
 			StackBytes: sb,
-		})
+		}
+		n++
 	}
+	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
-	return out
+	return tasksSnapRing[bufIdx][:n]
 }
 
 // onTimerTick runs inside the ARM timer IRQ (IRQs masked, before EOI).
@@ -301,6 +521,7 @@ func onTimerTick() {
 	if !initialized {
 		return
 	}
+	mm.RawSpinLock(&schedLock)
 	now := timer.Ticks()
 	tasks[currentIdx].ticksRun++
 
@@ -316,6 +537,7 @@ func onTimerTick() {
 	// Preempt immediately if currently idling and a real task just woke up.
 	if tasks[currentIdx].isIdle && wokeAny {
 		needResched = true
+		mm.RawSpinUnlock(&schedLock)
 		return
 	}
 
@@ -325,11 +547,17 @@ func onTimerTick() {
 	if sliceRemaining == 0 {
 		needResched = true
 	}
+	mm.RawSpinUnlock(&schedLock)
 }
 
 // onPostIRQ runs right after GICC_EOIR with IRQs still masked.
 func onPostIRQ() {
 	if !initialized || !needResched {
+		return
+	}
+	mm.RawSpinLock(&schedLock)
+	if !needResched {
+		mm.RawSpinUnlock(&schedLock)
 		return
 	}
 	needResched = false
@@ -339,8 +567,10 @@ func onPostIRQ() {
 	scheduleLocked()
 }
 
-// scheduleLocked picks the next runnable task (round-robin, preferring non-idle)
-// and performs the AArch64 context switch. Must be called with IRQs masked.
+// scheduleLocked picks the next runnable task (round-robin, preferring non-idle),
+// switches TTBR0_EL1 when moving between address spaces, and performs the AArch64
+// context switch. Must be called with IRQs masked and schedLock held; unlocks
+// schedLock before switching or returning.
 func scheduleLocked() {
 	reapDeadLocked()
 
@@ -367,6 +597,7 @@ func scheduleLocked() {
 		} else if tasks[currentIdx].state == StateReady {
 			nextIdx = currentIdx
 		} else {
+			mm.RawSpinUnlock(&schedLock)
 			return
 		}
 	}
@@ -374,14 +605,30 @@ func scheduleLocked() {
 	sliceRemaining = TimeSliceTicks
 	if nextIdx == currentIdx {
 		tasks[currentIdx].state = StateRunning
+		mm.RawSpinUnlock(&schedLock)
 		return
 	}
 
 	prevIdx := currentIdx
+	prevTTBR0 := tasks[prevIdx].ttbr0
+	if prevTTBR0 == 0 {
+		prevTTBR0 = uint64(mm.RootTableAddr())
+	}
+	nextTTBR0 := tasks[nextIdx].ttbr0
+	if nextTTBR0 == 0 {
+		nextTTBR0 = uint64(mm.RootTableAddr())
+	}
+
 	currentIdx = nextIdx
 	tasks[nextIdx].state = StateRunning
 	tasks[nextIdx].switches++
 	totalSwitches++
+
+	mm.RawSpinUnlock(&schedLock)
+
+	if nextTTBR0 != prevTTBR0 {
+		mm.SwitchTTBR0(uintptr(nextTTBR0))
+	}
 
 	contextSwitch(&tasks[prevIdx].ctx, &tasks[nextIdx].ctx)
 }

@@ -59,21 +59,23 @@ secondaryEntry:
 .type hwSpinLock, %function
 hwSpinLock:
     mov     w2, #1
-    sevl
 1:
-    wfe
-2:
     ldaxr   w1, [x0]
-    cbnz    w1, 1b
+    cbnz    w1, 2f
     stlxr   w3, w2, [x0]
-    cbnz    w3, 2b
+    cbnz    w3, 1b
     ret
+2:
+    clrex
+    wfe
+    b       1b
 
 /* void hwSpinUnlock(uint32 *lock) */
 .global hwSpinUnlock
 .type hwSpinUnlock, %function
 hwSpinUnlock:
     stlr    wzr, [x0]
+    dsb     ish
     sev
     ret
 

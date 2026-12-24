@@ -10,6 +10,7 @@ typedef long int64_t;
 #define SYS_UPTIME 102
 #define SYS_YIELD  124
 #define SYS_GETPID 172
+#define SYS_BRK    214
 
 static inline int64_t syscall3(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2) {
     register uint64_t x0 __asm__("x0") = a0;
@@ -43,6 +44,10 @@ static inline void sys_yield(void) {
 
 static inline void sys_sleep(uint64_t ms) {
     syscall3(SYS_SLEEP, ms, 0, 0);
+}
+
+static inline void *sys_brk(void *addr) {
+    return (void *)syscall3(SYS_BRK, (uint64_t)addr, 0, 0);
 }
 
 static inline void uputs(const char *s) {

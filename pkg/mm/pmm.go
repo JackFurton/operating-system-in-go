@@ -33,6 +33,7 @@ var (
 	pmmUsed    uint64
 	pmmReady   bool
 	pmmNextFit uint64
+	pmmLock    uint32
 )
 
 // InitPMM initializes the physical page frame allocator over [start, end).
@@ -91,12 +92,15 @@ func AllocPages(n int) (uintptr, bool) {
 		return 0, false
 	}
 	need := uint64(n)
-	if need > pmmTotal-pmmUsed {
-		return 0, false
-	}
 
 	state := psci.SaveAndDisableIRQs()
-	defer psci.RestoreIRQs(state)
+	RawSpinLock(&pmmLock)
+
+	if need > pmmTotal-pmmUsed {
+		RawSpinUnlock(&pmmLock)
+		psci.RestoreIRQs(state)
+		return 0, false
+	}
 
 	// Search starting from pmmNextFit, wrapping around once.
 	for pass := 0; pass < 2; pass++ {
@@ -131,12 +135,17 @@ func AllocPages(n int) (uintptr, bool) {
 					pmmNextFit = 0
 				}
 				addr := pmmBase + uintptr(runStart)*PageSize
+				RawSpinUnlock(&pmmLock)
+				psci.RestoreIRQs(state)
+
 				zeroMemory(addr, uintptr(need)*PageSize)
 				return addr, true
 			}
 		}
 	}
 
+	RawSpinUnlock(&pmmLock)
+	psci.RestoreIRQs(state)
 	return 0, false
 }
 
@@ -156,7 +165,7 @@ func FreePages(addr uintptr, n int) {
 	}
 
 	state := psci.SaveAndDisableIRQs()
-	defer psci.RestoreIRQs(state)
+	RawSpinLock(&pmmLock)
 
 	for i := uint64(0); i < uint64(n) && startIdx+i < pmmTotal; i++ {
 		if bitmapTest(startIdx + i) {
@@ -167,17 +176,23 @@ func FreePages(addr uintptr, n int) {
 	if startIdx < pmmNextFit {
 		pmmNextFit = startIdx
 	}
+
+	RawSpinUnlock(&pmmLock)
+	psci.RestoreIRQs(state)
 }
 
 // Stats returns a snapshot of physical page frame utilization.
 func Stats() PMMStats {
 	state := psci.SaveAndDisableIRQs()
-	defer psci.RestoreIRQs(state)
-	return PMMStats{
+	RawSpinLock(&pmmLock)
+	st := PMMStats{
 		StartAddr:  pmmBase,
 		EndAddr:    pmmBase + uintptr(pmmTotal)*PageSize,
 		TotalPages: pmmTotal,
 		UsedPages:  pmmUsed,
 		FreePages:  pmmTotal - pmmUsed,
 	}
+	RawSpinUnlock(&pmmLock)
+	psci.RestoreIRQs(state)
+	return st
 }
