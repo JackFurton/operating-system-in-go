@@ -1,7 +1,9 @@
 package user
 
 import (
+	"errors"
 	"io"
+	"unsafe"
 
 	"github.com/JackFurton/operating-system-in-go/pkg/kfmt"
 	"github.com/JackFurton/operating-system-in-go/pkg/ksync"
@@ -184,8 +186,36 @@ func initStdFDs(stdin, stdout, stderr vfs.File) ([3]*openFile, bool) {
 
 // --- Console fallback vfs.File ---
 
+var errConsoleIntr = errors.New("console read interrupted by Ctrl-C")
+
 type consoleFile struct {
-	isInput bool
+	isInput  bool
+	lock     ksync.SpinLock
+	reading  bool
+	readyBuf [512]byte
+	readyPos int
+	readyLen int
+	lastCR   bool
+}
+
+func (c *consoleFile) waitKey() uintptr {
+	return uintptr(unsafe.Pointer(&c.reading))
+}
+
+func (c *consoleFile) releaseReader() {
+	c.lock.Lock()
+	c.reading = false
+	wk := c.waitKey()
+	c.lock.Unlock()
+	sched.WakeOne(wk)
+}
+
+func consolePutChar(b byte) {
+	if kfmt.Sink != nil {
+		kfmt.Sink(b)
+	} else {
+		uart.PutChar(b)
+	}
 }
 
 func (c *consoleFile) Read(p []byte) (int, error) {
@@ -195,32 +225,144 @@ func (c *consoleFile) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
+
+	// Serialize concurrent EL0 console readers across SMP cores so only one
+	// reader at a time touches uart.TryReadChar() / term.PopKey() / readyBuf.
+	// Never hold c.lock across blocking waits.
+	c.lock.Lock()
+	for c.reading {
+		if sched.IsKilled() {
+			c.lock.Unlock()
+			return 0, vfs.ErrClosed
+		}
+		c.lock.SleepOn(c.waitKey())
+		c.lock.Lock()
+	}
+	if sched.IsKilled() {
+		c.lock.Unlock()
+		return 0, vfs.ErrClosed
+	}
+	c.reading = true
+
+	// Drain any buffered remainder from the previous line without blocking.
+	if c.readyPos < c.readyLen {
+		n := copy(p, c.readyBuf[c.readyPos:c.readyLen])
+		c.readyPos += n
+		if c.readyPos >= c.readyLen {
+			c.readyPos = 0
+			c.readyLen = 0
+		}
+		c.reading = false
+		wk := c.waitKey()
+		c.lock.Unlock()
+		sched.WakeOne(wk)
+		return n, nil
+	}
+	lastCR := c.lastCR
+	c.lock.Unlock()
+
+	defer c.releaseReader()
+
+	// Canonical interactive line-reading loop (NEVER holds any SpinLock while yielding).
+	var line [512]byte
+	lineLen := 0
 	for {
 		if sched.IsKilled() {
 			return 0, vfs.ErrClosed
 		}
-		if ch, ok := uart.TryReadChar(); ok {
-			if ch == 0x04 { // Ctrl-D -> EOF
+		var ch byte
+		var ok bool
+		// Only pop from UART's IRQ-filled ring buffer when Buffered() > 0 so we
+		// never race with Core 0's PL011 IRQ handler draining the hardware FIFO.
+		if uart.Buffered() > 0 {
+			ch, ok = uart.TryReadChar()
+		}
+		if !ok {
+			ch, ok = term.PopKey()
+		}
+		if !ok {
+			sched.SleepMs(2)
+			continue
+		}
+
+		// Swallow LF immediately following CR (handles CRLF serial streams cleanly).
+		if ch == '\n' && lastCR {
+			lastCR = false
+			c.lock.Lock()
+			c.lastCR = false
+			c.lock.Unlock()
+			continue
+		}
+		lastCR = false
+
+		switch ch {
+		case 0x03: // Ctrl-C: echo ^C, discard current line, return -EINTR.
+			consolePutChar('^')
+			consolePutChar('C')
+			consolePutChar('\n')
+			c.lock.Lock()
+			c.lastCR = false
+			c.lock.Unlock()
+			return 0, errConsoleIntr
+
+		case 0x04: // Ctrl-D: EOF on empty line, or flush buffered characters mid-line.
+			c.lock.Lock()
+			c.lastCR = false
+			c.lock.Unlock()
+			if lineLen == 0 {
 				return 0, io.EOF
 			}
-			if ch == '\r' {
-				ch = '\n'
+			goto done
+
+		case '\r', '\n':
+			isCR := ch == '\r'
+			consolePutChar('\n')
+			if lineLen < len(line) {
+				line[lineLen] = '\n'
+				lineLen++
 			}
-			p[0] = ch
-			return 1, nil
+			c.lock.Lock()
+			c.lastCR = isCR
+			c.lock.Unlock()
+			goto done
+
+		case '\b', 0x7f: // Backspace / DEL
+			if lineLen > 0 {
+				lineLen--
+				consolePutChar('\b')
+				consolePutChar(' ')
+				consolePutChar('\b')
+			}
+
+		case 0x15: // Ctrl-U: erase current line
+			for lineLen > 0 {
+				lineLen--
+				consolePutChar('\b')
+				consolePutChar(' ')
+				consolePutChar('\b')
+			}
+
+		default:
+			if (ch >= 0x20 && ch < 0x7F) || ch == '\t' {
+				if lineLen < len(line)-1 {
+					line[lineLen] = ch
+					lineLen++
+					consolePutChar(ch)
+				}
+			}
 		}
-		if ch, ok := term.PopKey(); ok {
-			if ch == 0x04 {
-				return 0, io.EOF
-			}
-			if ch == '\r' {
-				ch = '\n'
-			}
-			p[0] = ch
-			return 1, nil
-		}
-		sched.Yield()
 	}
+
+done:
+	n := copy(p, line[:lineLen])
+	if n < lineLen {
+		c.lock.Lock()
+		rem := copy(c.readyBuf[:], line[n:lineLen])
+		c.readyPos = 0
+		c.readyLen = rem
+		c.lock.Unlock()
+	}
+	return n, nil
 }
 
 func (c *consoleFile) Write(p []byte) (int, error) {
@@ -228,11 +370,7 @@ func (c *consoleFile) Write(p []byte) (int, error) {
 		return 0, vfs.ErrInvalid
 	}
 	for _, b := range p {
-		if kfmt.Sink != nil {
-			kfmt.Sink(b)
-		} else {
-			uart.PutChar(b)
-		}
+		consolePutChar(b)
 	}
 	return len(p), nil
 }

@@ -5,8 +5,45 @@ static void fail(const char *msg, int64_t got) {
     sys_exit(1);
 }
 
+static int run_capture(const char *path, char *const argv[], char *outbuf, uint64_t outcap, int64_t *status_out) {
+    int32_t out_p[2];
+    if (sys_pipe(out_p) != 0) {
+        return -1;
+    }
+    int32_t fds[3] = {-1, out_p[1], -1};
+    int64_t cpid = sys_spawn(path, argv, fds);
+    if (cpid <= 0) {
+        sys_close(out_p[0]);
+        sys_close(out_p[1]);
+        return -1;
+    }
+    sys_close(out_p[1]);
+
+    uint64_t outlen = 0;
+    while (outlen + 1 < outcap) {
+        int64_t nr = sys_read(out_p[0], outbuf + outlen, outcap - 1 - outlen);
+        if (nr <= 0) break;
+        outlen += (uint64_t)nr;
+    }
+    /* Drain any remaining bytes so child never blocks on pipe write. */
+    char drain[64];
+    while (sys_read(out_p[0], drain, sizeof(drain)) > 0) {}
+    outbuf[outlen] = '\0';
+    sys_close(out_p[0]);
+
+    int64_t st = -999;
+    int64_t wr = sys_waitpid(cpid, &st);
+    if (wr != cpid) {
+        return -1;
+    }
+    if (status_out != NULL) {
+        *status_out = st;
+    }
+    return (int)outlen;
+}
+
 __attribute__((section(".text.start")))
-void _start(void) {
+void _start(uint64_t argc, char **argv) {
     uint64_t mypid = sys_getpid();
     printf("[proctest] Starting EL0 POSIX syscall & process test suite (PID=%lu)\n", mypid);
 
@@ -251,6 +288,163 @@ void _start(void) {
     if (write_all((int)nullfd, big, 70000) != 70000) fail("write_all >64KiB", -1);
     sys_close((int)nullfd);
     printf("[proctest] [OK] edge cases (empty paths, >64KiB write, >32 argv, non-child waitpid)\n");
+
+    /* 9. EL0 cwd: sys_getcwd / sys_chdir + relative path resolution + child inheritance */
+    char cwd[128];
+    r = sys_getcwd(cwd, sizeof(cwd));
+    if (r != 2 || strcmp(cwd, "/") != 0) fail("initial sys_getcwd != /", r);
+    if (sys_getcwd(cwd, 0) != -EINVAL) fail("getcwd size=0", -1);
+    if (sys_getcwd(cwd, 1) != -ERANGE) fail("getcwd size=1", -1);
+    if (sys_getcwd((char *)0x40100000UL, 32) != -EFAULT) fail("getcwd kernel ptr", -1);
+    if (sys_getcwd((char *)_start, 32) != -EFAULT) fail("getcwd RO ptr", -1);
+    if (sys_chdir("") != -ENOENT) fail("chdir empty", -1);
+    if (sys_chdir("/no_such_dir_xyz") != -ENOENT) fail("chdir missing", -1);
+    if (sys_chdir("/README.txt") != -ENOTDIR) fail("chdir file", -1);
+    if (sys_chdir((const char *)0x40100000UL) != -EFAULT) fail("chdir kernel ptr", -1);
+
+    const char *cdir = "/tmp_cwd_test";
+    sys_unlink("/tmp_cwd_test/rel.txt");
+    sys_unlink("/tmp_cwd_test/rel2.txt");
+    sys_unlink(cdir);
+    if (sys_mkdir(cdir) != 0) fail("mkdir /tmp_cwd_test", -1);
+    if (sys_chdir(cdir) != 0) fail("chdir /tmp_cwd_test", -1);
+    r = sys_getcwd(cwd, sizeof(cwd));
+    if (r <= 0 || strcmp(cwd, cdir) != 0) fail("getcwd after chdir", r);
+
+    int64_t rfd = sys_open("rel.txt", O_CREAT | O_WRONLY | O_TRUNC);
+    if (rfd < 0) fail("open relative rel.txt", rfd);
+    if (write_all((int)rfd, "cwd-ok", 6) != 6) fail("write relative rel.txt", -1);
+    sys_close((int)rfd);
+
+    user_stat_t rst;
+    if (sys_stat("rel.txt", &rst) != 0 || rst.size != 6) fail("stat relative rel.txt", -1);
+    if (sys_rename("rel.txt", "rel2.txt") != 0) fail("rename relative", -1);
+
+    int64_t rel_dfd = sys_open(".", O_RDONLY);
+    if (rel_dfd < 0) fail("open relative .", rel_dfd);
+    user_dirent_t rel_dents[4];
+    int64_t rdn = sys_getdents((int)rel_dfd, rel_dents, sizeof(rel_dents));
+    sys_close((int)rel_dfd);
+    if (rdn != (int64_t)sizeof(user_dirent_t) || strcmp(rel_dents[0].name, "rel2.txt") != 0) {
+        fail("getdents relative .", rdn);
+    }
+
+    /* Child inherits cwd and resolves relative executable path ../bin/ucat & arg rel2.txt */
+    char capbuf[512];
+    char *rel_ucat_argv[] = {"ucat", "rel2.txt", NULL};
+    int64_t child_rc = -1;
+    if (run_capture("../bin/ucat", rel_ucat_argv, capbuf, sizeof(capbuf), &child_rc) < 0 ||
+        child_rc != 0 || strcmp(capbuf, "cwd-ok") != 0) {
+        fail("spawn relative ../bin/ucat with inherited cwd", child_rc);
+    }
+
+    if (sys_unlink("rel2.txt") != 0) fail("unlink relative rel2.txt", -1);
+    if (sys_chdir("..") != 0) fail("chdir ..", -1);
+    r = sys_getcwd(cwd, sizeof(cwd));
+    if (r != 2 || strcmp(cwd, "/") != 0) fail("getcwd after chdir ..", r);
+    if (sys_unlink(cdir) != 0) fail("unlink /tmp_cwd_test", -1);
+    printf("[proctest] [OK] cwd syscalls (getcwd/chdir + relative paths + child inheritance)\n");
+
+    /* 10. POSIX Socket FD error handling & EFAULT checks (+ live TCP check when host/port passed) */
+    if (sys_socket(99, SOCK_STREAM, 0) != -EAFNOSUPPORT) fail("socket bad family", -1);
+    if (sys_socket(AF_INET, 99, 0) != -EPROTONOSUPPORT) fail("socket bad type", -1);
+    if (sys_socket(AF_INET, SOCK_STREAM, IPPROTO_UDP) != -EPROTONOSUPPORT) fail("socket bad proto", -1);
+
+    user_sockaddr_in_t saddr;
+    saddr.family = AF_INET;
+    saddr.port = htons(80);
+    saddr.ip[0] = 10; saddr.ip[1] = 0; saddr.ip[2] = 2; saddr.ip[3] = 2;
+
+    if (sys_connect(0, &saddr, sizeof(saddr)) != -ENOTSOCK) fail("connect non-socket fd 0", -1);
+    if (sys_connect(99, &saddr, sizeof(saddr)) != -EBADF) fail("connect bad fd", -1);
+
+    int64_t sfd = sys_socket(AF_INET, SOCK_STREAM, 0);
+    if (sfd < 0) fail("sys_socket SOCK_STREAM", sfd);
+    char sbuf[16];
+    if (sys_read((int)sfd, sbuf, sizeof(sbuf)) != -ENOTCONN) fail("tcp read unconnected", -1);
+    if (sys_write((int)sfd, "x", 1) != -ENOTCONN) fail("tcp write unconnected", -1);
+    if (sys_sendto((int)sfd, "x", 1, 0, NULL, 0) != -ENOTCONN) fail("tcp sendto unconnected", -1);
+    if (sys_recvfrom((int)sfd, sbuf, sizeof(sbuf), 0, NULL, NULL) != -ENOTCONN) fail("tcp recvfrom unconnected", -1);
+    if (sys_connect((int)sfd, (const user_sockaddr_in_t *)0x40100000UL, sizeof(saddr)) != -EFAULT) fail("connect kernel ptr", -1);
+    if (sys_connect((int)sfd, &saddr, 4) != -EINVAL) fail("connect short addrlen", -1);
+    user_sockaddr_in_t bad_addr = saddr;
+    bad_addr.family = 99;
+    if (sys_connect((int)sfd, &bad_addr, sizeof(bad_addr)) != -EAFNOSUPPORT) fail("connect bad family", -1);
+    bad_addr.family = AF_INET;
+    bad_addr.port = 0;
+    if (sys_connect((int)sfd, &bad_addr, sizeof(bad_addr)) != -EINVAL) fail("connect port 0", -1);
+    if (sys_close((int)sfd) != 0) fail("close tcp socket", -1);
+
+    int64_t ufd = sys_socket(AF_INET, SOCK_DGRAM, 0);
+    if (ufd < 0) fail("sys_socket SOCK_DGRAM", ufd);
+    if (sys_sendto((int)ufd, "hi", 2, 0, NULL, 0) != -EDESTADDRREQ) fail("udp sendto no dest", -1);
+    if (sys_sendto((int)ufd, (const void *)0x40100000UL, 4, 0, &saddr, sizeof(saddr)) != -EFAULT) fail("udp sendto kernel buf", -1);
+    if (sys_recvfrom((int)ufd, (void *)_start, 4, 0, NULL, NULL) != -EFAULT) fail("udp recvfrom RO buf", -1);
+    if (sys_connect((int)ufd, &saddr, sizeof(saddr)) != 0) fail("udp connect peer bind", -1);
+    if (sys_recvfrom((int)ufd, sbuf, sizeof(sbuf), 0, NULL, NULL) != -EAGAIN) fail("udp recvfrom empty", -1);
+    if (sys_close((int)ufd) != 0) fail("close udp socket", -1);
+
+    /* Optional live TCP socket transfer test when invoked as: proctest <host> <port> */
+    if (argc >= 3 && argv != NULL && argv[1] != NULL && argv[2] != NULL) {
+        uint8_t tip[4];
+        int64_t tport = atoi(argv[2]);
+        if (sys_dns_resolve(argv[1], tip) != 0 || tport <= 0 || tport > 65535) {
+            fail("live socket target resolve", -1);
+        }
+        int64_t tfd = sys_socket(AF_INET, SOCK_STREAM, 0);
+        if (tfd < 0) fail("live tcp socket", tfd);
+        user_sockaddr_in_t taddr;
+        taddr.family = AF_INET;
+        taddr.port = htons((uint16_t)tport);
+        memcpy(taddr.ip, tip, 4);
+        r = sys_connect((int)tfd, &taddr, sizeof(taddr));
+        if (r != 0) {
+            sys_close((int)tfd);
+            fail("live tcp connect", r);
+        }
+        const char *req = "GET / HTTP/1.0\r\nHost: 10.0.2.2\r\n\r\n";
+        if (write_all((int)tfd, req, strlen(req)) != (int64_t)strlen(req)) {
+            sys_close((int)tfd);
+            fail("live tcp write", -1);
+        }
+        char tbuf[256];
+        int64_t tn = sys_read((int)tfd, tbuf, sizeof(tbuf) - 1);
+        sys_close((int)tfd);
+        if (tn <= 0) fail("live tcp read", tn);
+        tbuf[tn] = '\0';
+        printf("[proctest] [OK] live TCP socket transfer (%ld bytes from %s:%ld)\n", tn, argv[1], tport);
+    } else {
+        printf("[proctest] [OK] POSIX socket syscalls (TCP/UDP error handling & -EFAULT checks)\n");
+    }
+
+    /* 11. /bin/ush -c self-checks (cd, pwd, pipelines, redirection, quotes, chaining) */
+    char *ush1[] = {"/bin/ush", "-c", "cd /etc && pwd && ucat motd", NULL};
+    if (run_capture("/bin/ush", ush1, capbuf, sizeof(capbuf), &child_rc) < 0 ||
+        child_rc != 0 || strstr(capbuf, "/etc") == NULL || strstr(capbuf, "GoOS") == NULL) {
+        fail("ush -c cd/pwd/ucat", child_rc);
+    }
+
+    char *ush2[] = {"/bin/ush", "-c", "uls /bin | ugrep ush | uwc -l", NULL};
+    if (run_capture("/bin/ush", ush2, capbuf, sizeof(capbuf), &child_rc) < 0 ||
+        child_rc != 0 || atoi(capbuf) != 1) {
+        fail("ush -c pipeline uls|ugrep|uwc", child_rc);
+    }
+
+    sys_unlink("/tmp/pt_ush.txt");
+    char *ush3[] = {"/bin/ush", "-c", "echo 'line one' > /tmp/pt_ush.txt && echo \"line two\" >> /tmp/pt_ush.txt && uwc -l < /tmp/pt_ush.txt", NULL};
+    if (run_capture("/bin/ush", ush3, capbuf, sizeof(capbuf), &child_rc) < 0 ||
+        child_rc != 0 || atoi(capbuf) != 2) {
+        sys_unlink("/tmp/pt_ush.txt");
+        fail("ush -c redir >/>>/<", child_rc);
+    }
+    sys_unlink("/tmp/pt_ush.txt");
+
+    char *ush4[] = {"/bin/ush", "-c", "cd /no_such_dir && echo BAD; echo OK_CHAIN", NULL};
+    if (run_capture("/bin/ush", ush4, capbuf, sizeof(capbuf), &child_rc) < 0 ||
+        child_rc != 0 || strstr(capbuf, "OK_CHAIN") == NULL || strstr(capbuf, "BAD") != NULL) {
+        fail("ush -c && short-circuit and ;", child_rc);
+    }
+    printf("[proctest] [OK] /bin/ush -c self-checks (cd/pwd/pipes/redir/quotes/&&/;)\n");
 
     printf("[proctest] ALL TESTS PASSED\n");
     sys_exit(0);

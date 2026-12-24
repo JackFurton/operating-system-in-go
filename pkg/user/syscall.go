@@ -13,10 +13,12 @@ import (
 
 const (
 	// Linux AArch64-compatible POSIX syscall numbers (passed in x8).
+	SysGetcwd     uint64 = 17
 	SysDup2       uint64 = 24
 	SysMkdir      uint64 = 34
 	SysUnlink     uint64 = 35
 	SysRename     uint64 = 38
+	SysChdir      uint64 = 49
 	SysOpen       uint64 = 56
 	SysClose      uint64 = 57
 	SysPipe       uint64 = 59
@@ -31,6 +33,10 @@ const (
 	SysYield      uint64 = 124
 	SysKill       uint64 = 129
 	SysGetPID     uint64 = 172
+	SysSocket     uint64 = 198
+	SysConnect    uint64 = 203
+	SysSendto     uint64 = 206
+	SysRecvfrom   uint64 = 207
 	SysBrk        uint64 = 214
 	SysSpawn      uint64 = 220
 	SysWaitPID    uint64 = 260
@@ -46,31 +52,43 @@ const (
 	userDirentSize = 64
 
 	// Negative POSIX errno values encoded as two's-complement uint64.
-	errEPERM        uint64 = ^uint64(0)   // -1
-	errENOENT       uint64 = ^uint64(1)   // -2
-	errESRCH        uint64 = ^uint64(2)   // -3
-	errEINTR        uint64 = ^uint64(3)   // -4
-	errEIO          uint64 = ^uint64(4)   // -5
-	errENOEXEC      uint64 = ^uint64(7)   // -8
-	errEBADF        uint64 = ^uint64(8)   // -9
-	errECHILD       uint64 = ^uint64(9)   // -10
-	errEAGAIN       uint64 = ^uint64(10)  // -11
-	errENOMEM       uint64 = ^uint64(11)  // -12
-	errEACCES       uint64 = ^uint64(12)  // -13
-	errEFAULT       uint64 = ^uint64(13)  // -14
-	errEEXIST       uint64 = ^uint64(16)  // -17
-	errENOTDIR      uint64 = ^uint64(19)  // -20
-	errEISDIR       uint64 = ^uint64(20)  // -21
-	errEINVAL       uint64 = ^uint64(21)  // -22
-	errEMFILE       uint64 = ^uint64(23)  // -24
-	errENOSPC       uint64 = ^uint64(27)  // -28
-	errESPIPE       uint64 = ^uint64(28)  // -29
-	errEROFS        uint64 = ^uint64(29)  // -30
-	errEPIPE        uint64 = ^uint64(31)  // -32
-	errENAMETOOLONG uint64 = ^uint64(35)  // -36
-	errENOSYS       uint64 = ^uint64(37)  // -38
-	errENOTEMPTY    uint64 = ^uint64(38)  // -39
-	errENETUNREACH  uint64 = ^uint64(100) // -101
+	errEPERM           uint64 = ^uint64(0)   // -1
+	errENOENT          uint64 = ^uint64(1)   // -2
+	errESRCH           uint64 = ^uint64(2)   // -3
+	errEINTR           uint64 = ^uint64(3)   // -4
+	errEIO             uint64 = ^uint64(4)   // -5
+	errENOEXEC         uint64 = ^uint64(7)   // -8
+	errEBADF           uint64 = ^uint64(8)   // -9
+	errECHILD          uint64 = ^uint64(9)   // -10
+	errEAGAIN          uint64 = ^uint64(10)  // -11
+	errENOMEM          uint64 = ^uint64(11)  // -12
+	errEACCES          uint64 = ^uint64(12)  // -13
+	errEFAULT          uint64 = ^uint64(13)  // -14
+	errEEXIST          uint64 = ^uint64(16)  // -17
+	errENOTDIR         uint64 = ^uint64(19)  // -20
+	errEISDIR          uint64 = ^uint64(20)  // -21
+	errEINVAL          uint64 = ^uint64(21)  // -22
+	errEMFILE          uint64 = ^uint64(23)  // -24
+	errENOSPC          uint64 = ^uint64(27)  // -28
+	errESPIPE          uint64 = ^uint64(28)  // -29
+	errEROFS           uint64 = ^uint64(29)  // -30
+	errEPIPE           uint64 = ^uint64(31)  // -32
+	errERANGE          uint64 = ^uint64(33)  // -34
+	errENAMETOOLONG    uint64 = ^uint64(35)  // -36
+	errENOSYS          uint64 = ^uint64(37)  // -38
+	errENOTEMPTY       uint64 = ^uint64(38)  // -39
+	errENOTSOCK        uint64 = ^uint64(87)  // -88
+	errEDESTADDRREQ    uint64 = ^uint64(88)  // -89
+	errEMSGSIZE        uint64 = ^uint64(89)  // -90
+	errEPROTONOSUPPORT uint64 = ^uint64(92)  // -93
+	errEOPNOTSUPP      uint64 = ^uint64(94)  // -95
+	errEAFNOSUPPORT    uint64 = ^uint64(96)  // -97
+	errENETUNREACH     uint64 = ^uint64(100) // -101
+	errECONNRESET      uint64 = ^uint64(103) // -104
+	errEISCONN         uint64 = ^uint64(105) // -106
+	errENOTCONN        uint64 = ^uint64(106) // -107
+	errETIMEDOUT       uint64 = ^uint64(109) // -110
+	errECONNREFUSED    uint64 = ^uint64(110) // -111
 )
 
 func vfsErrToErrno(err error) uint64 {
@@ -99,9 +117,39 @@ func vfsErrToErrno(err error) uint64 {
 		return errEPIPE
 	case vfs.ErrUnsupported:
 		return errENOSYS
+	case errConsoleIntr:
+		return errEINTR
+	case errSockNotConn:
+		return errENOTCONN
+	case errSockAgain:
+		return errEAGAIN
+	case net.ErrNoNetwork, net.ErrNoRoute, net.ErrDNSFailed:
+		return errENETUNREACH
+	case net.ErrTimeout:
+		return errETIMEDOUT
+	case net.ErrReset:
+		return errECONNRESET
+	case net.ErrClosed:
+		return errEPIPE
+	case net.ErrConnFull:
+		return errEAGAIN
 	default:
 		return errEIO
 	}
+}
+
+func resolveUserPath(p *userProc, path string) string {
+	if len(path) > 0 && path[0] == '/' {
+		return vfs.CleanPath(path)
+	}
+	base := p.cwd
+	if base == "" {
+		base = "/"
+	}
+	if base == "/" {
+		return vfs.CleanPath("/" + path)
+	}
+	return vfs.CleanPath(base + "/" + path)
 }
 
 // dispatchSyscall runs with IRQs enabled (except SysExit which is handled
@@ -110,6 +158,10 @@ func vfsErrToErrno(err error) uint64 {
 func dispatchSyscall(p *userProc, frame *trap.TrapFrame) uint64 {
 	sysNum := frame.X[8]
 	switch sysNum {
+	case SysGetcwd:
+		return sysGetcwd(p, uintptr(frame.X[0]), uintptr(frame.X[1]))
+	case SysChdir:
+		return sysChdir(p, uintptr(frame.X[0]))
 	case SysRead:
 		return sysRead(p, frame.X[0], uintptr(frame.X[1]), uintptr(frame.X[2]))
 	case SysWrite:
@@ -140,6 +192,14 @@ func dispatchSyscall(p *userProc, frame *trap.TrapFrame) uint64 {
 		return sysWaitPID(p, int64(frame.X[0]), uintptr(frame.X[1]))
 	case SysKill:
 		return sysKill(p, int64(frame.X[0]), int64(frame.X[1]))
+	case SysSocket:
+		return sysSocket(p, frame.X[0], frame.X[1], frame.X[2])
+	case SysConnect:
+		return sysConnect(p, frame.X[0], uintptr(frame.X[1]), uintptr(frame.X[2]))
+	case SysSendto:
+		return sysSendto(p, frame.X[0], uintptr(frame.X[1]), uintptr(frame.X[2]), frame.X[3], uintptr(frame.X[4]), uintptr(frame.X[5]))
+	case SysRecvfrom:
+		return sysRecvfrom(p, frame.X[0], uintptr(frame.X[1]), uintptr(frame.X[2]), frame.X[3], uintptr(frame.X[4]), uintptr(frame.X[5]))
 	case SysHTTPGet:
 		return sysHTTPGet(p, uintptr(frame.X[0]), uintptr(frame.X[1]), uintptr(frame.X[2]), uintptr(frame.X[3]))
 	case SysDNSResolve:
@@ -164,6 +224,50 @@ func dispatchSyscall(p *userProc, frame *trap.TrapFrame) uint64 {
 		kfmt.Printf("[el0-syscall] Unknown syscall #%u from ELR=%p\n", sysNum, frame.ELR)
 		return errENOSYS
 	}
+}
+
+func sysGetcwd(p *userProc, bufVA, bufLen uintptr) uint64 {
+	if bufLen == 0 {
+		return errEINVAL
+	}
+	if bufLen > maxSysIOLen {
+		bufLen = maxSysIOLen
+	}
+	if !validateUserWritable(p.rootL1, bufVA, bufLen) {
+		return errEFAULT
+	}
+	cwd := p.cwd
+	if cwd == "" {
+		cwd = "/"
+	}
+	need := uintptr(len(cwd) + 1)
+	if bufLen < need {
+		return errERANGE
+	}
+	if !copyStringToUser(p.rootL1, bufVA, cwd) {
+		return errEFAULT
+	}
+	return uint64(need)
+}
+
+func sysChdir(p *userProc, pathVA uintptr) uint64 {
+	rawPath, errno := copyCStringFromUser(p.rootL1, pathVA, maxUserPathLen)
+	if errno != 0 {
+		return errno
+	}
+	if len(rawPath) == 0 {
+		return errENOENT
+	}
+	absPath := resolveUserPath(p, rawPath)
+	st, err := vfs.Stat(absPath)
+	if err != nil {
+		return vfsErrToErrno(err)
+	}
+	if st.Type != vfs.TypeDir {
+		return errENOTDIR
+	}
+	p.cwd = absPath
+	return 0
 }
 
 func sysRead(p *userProc, fd uint64, bufVA, length uintptr) uint64 {
@@ -248,13 +352,14 @@ func sysWrite(p *userProc, fd uint64, bufVA, length uintptr) uint64 {
 }
 
 func sysOpen(p *userProc, pathVA uintptr, flags int) uint64 {
-	path, errno := copyCStringFromUser(p.rootL1, pathVA, maxUserPathLen)
+	rawPath, errno := copyCStringFromUser(p.rootL1, pathVA, maxUserPathLen)
 	if errno != 0 {
 		return errno
 	}
-	if len(path) == 0 {
+	if len(rawPath) == 0 {
 		return errENOENT
 	}
+	path := resolveUserPath(p, rawPath)
 
 	// Ensure a free FD slot exists before opening.
 	slot := -1
@@ -328,13 +433,14 @@ func sysLseek(p *userProc, fd uint64, offset int64, whence int) uint64 {
 }
 
 func sysStat(p *userProc, pathVA, statVA uintptr) uint64 {
-	path, errno := copyCStringFromUser(p.rootL1, pathVA, maxUserPathLen)
+	rawPath, errno := copyCStringFromUser(p.rootL1, pathVA, maxUserPathLen)
 	if errno != 0 {
 		return errno
 	}
-	if len(path) == 0 {
+	if len(rawPath) == 0 {
 		return errENOENT
 	}
+	path := resolveUserPath(p, rawPath)
 	if !validateUserWritable(p.rootL1, statVA, userStatSize) {
 		return errEFAULT
 	}
@@ -392,13 +498,14 @@ func sysGetdents(p *userProc, fdOrPath uint64, bufVA, bufLen uintptr) uint64 {
 	var entries []vfs.Entry
 
 	if fdOrPath >= uint64(UserBaseVA) && fdOrPath < uint64(UserLimitVA) {
-		path, errno := copyCStringFromUser(p.rootL1, uintptr(fdOrPath), maxUserPathLen)
+		rawPath, errno := copyCStringFromUser(p.rootL1, uintptr(fdOrPath), maxUserPathLen)
 		if errno != 0 {
 			return errno
 		}
-		if len(path) == 0 {
+		if len(rawPath) == 0 {
 			return errENOENT
 		}
+		path := resolveUserPath(p, rawPath)
 		list, err := vfs.List(path)
 		if err != nil {
 			return vfsErrToErrno(err)
@@ -432,13 +539,14 @@ func sysGetdents(p *userProc, fdOrPath uint64, bufVA, bufLen uintptr) uint64 {
 }
 
 func sysMkdir(p *userProc, pathVA uintptr) uint64 {
-	path, errno := copyCStringFromUser(p.rootL1, pathVA, maxUserPathLen)
+	rawPath, errno := copyCStringFromUser(p.rootL1, pathVA, maxUserPathLen)
 	if errno != 0 {
 		return errno
 	}
-	if len(path) == 0 {
+	if len(rawPath) == 0 {
 		return errENOENT
 	}
+	path := resolveUserPath(p, rawPath)
 	if err := vfs.Mkdir(path); err != nil {
 		return vfsErrToErrno(err)
 	}
@@ -446,13 +554,14 @@ func sysMkdir(p *userProc, pathVA uintptr) uint64 {
 }
 
 func sysUnlink(p *userProc, pathVA uintptr) uint64 {
-	path, errno := copyCStringFromUser(p.rootL1, pathVA, maxUserPathLen)
+	rawPath, errno := copyCStringFromUser(p.rootL1, pathVA, maxUserPathLen)
 	if errno != 0 {
 		return errno
 	}
-	if len(path) == 0 {
+	if len(rawPath) == 0 {
 		return errENOENT
 	}
+	path := resolveUserPath(p, rawPath)
 	if err := vfs.Remove(path); err != nil {
 		return vfsErrToErrno(err)
 	}
@@ -460,17 +569,19 @@ func sysUnlink(p *userProc, pathVA uintptr) uint64 {
 }
 
 func sysRename(p *userProc, oldVA, newVA uintptr) uint64 {
-	oldPath, errno := copyCStringFromUser(p.rootL1, oldVA, maxUserPathLen)
+	rawOld, errno := copyCStringFromUser(p.rootL1, oldVA, maxUserPathLen)
 	if errno != 0 {
 		return errno
 	}
-	newPath, errno := copyCStringFromUser(p.rootL1, newVA, maxUserPathLen)
+	rawNew, errno := copyCStringFromUser(p.rootL1, newVA, maxUserPathLen)
 	if errno != 0 {
 		return errno
 	}
-	if len(oldPath) == 0 || len(newPath) == 0 {
+	if len(rawOld) == 0 || len(rawNew) == 0 {
 		return errENOENT
 	}
+	oldPath := resolveUserPath(p, rawOld)
+	newPath := resolveUserPath(p, rawNew)
 	if err := vfs.Rename(oldPath, newPath); err != nil {
 		return vfsErrToErrno(err)
 	}
@@ -533,13 +644,14 @@ func sysDup2(p *userProc, oldfd, newfd uint64) uint64 {
 }
 
 func sysSpawn(p *userProc, pathVA, argvVA, fdsVA uintptr) uint64 {
-	path, errno := copyCStringFromUser(p.rootL1, pathVA, maxUserPathLen)
+	rawPath, errno := copyCStringFromUser(p.rootL1, pathVA, maxUserPathLen)
 	if errno != 0 {
 		return errno
 	}
-	if len(path) == 0 {
+	if len(rawPath) == 0 {
 		return errENOENT
 	}
+	path := resolveUserPath(p, rawPath)
 
 	var argsBuf [maxArgc]string
 	argc := 0
@@ -623,7 +735,7 @@ func sysSpawn(p *userProc, pathVA, argvVA, fdsVA uintptr) uint64 {
 		return vfsErrToErrno(err)
 	}
 
-	pid, serr := spawnELFWithOpenFiles(path, elfData, args, childFDs, p.pid)
+	pid, serr := spawnELFWithOpenFiles(path, elfData, args, childFDs, p.pid, p.cwd)
 	if serr != nil {
 		switch serr {
 		case ErrBadELF, ErrBadAddr:

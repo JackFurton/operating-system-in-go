@@ -82,6 +82,7 @@ type userProc struct {
 	brkMax    uintptr
 	exitCode  int64
 	retCtx    RetCtx
+	cwd       string
 	fds       [MaxFDs]*openFile
 }
 
@@ -142,7 +143,7 @@ func SpawnELFIO(name string, elfData []byte, args []string, stdin, stdout, stder
 	if !ok {
 		return -1, ErrBusy
 	}
-	pid, err := spawnELFInternal(name, elfData, args, stdFDs, 0)
+	pid, err := spawnELFInternal(name, elfData, args, stdFDs, 0, "/")
 	if err != nil {
 		for i := 0; i < 3; i++ {
 			stdFDs[i].discardWithoutClose()
@@ -153,14 +154,14 @@ func SpawnELFIO(name string, elfData []byte, args []string, stdin, stdout, stder
 }
 
 // spawnELFWithOpenFiles spawns an EL0 child inheriting refcounted *openFile
-// entries from a parent process (used by SYS_SPAWN).
-func spawnELFWithOpenFiles(name string, elfData []byte, args []string, inherited [3]*openFile, parentPID int) (int, error) {
+// entries and cwd from a parent process (used by SYS_SPAWN).
+func spawnELFWithOpenFiles(name string, elfData []byte, args []string, inherited [3]*openFile, parentPID int, cwd string) (int, error) {
 	for i := 0; i < 3; i++ {
 		if inherited[i] != nil {
 			inherited[i].incRef()
 		}
 	}
-	pid, err := spawnELFInternal(name, elfData, args, inherited, parentPID)
+	pid, err := spawnELFInternal(name, elfData, args, inherited, parentPID, cwd)
 	if err != nil {
 		for i := 0; i < 3; i++ {
 			if inherited[i] != nil {
@@ -172,9 +173,14 @@ func spawnELFWithOpenFiles(name string, elfData []byte, args []string, inherited
 	return pid, nil
 }
 
-func spawnELFInternal(name string, elfData []byte, args []string, stdFDs [3]*openFile, parentPID int) (int, error) {
+func spawnELFInternal(name string, elfData []byte, args []string, stdFDs [3]*openFile, parentPID int, cwd string) (int, error) {
 	if name == "" {
 		name = "el0"
+	}
+	if cwd == "" {
+		cwd = "/"
+	} else {
+		cwd = vfs.CleanPath(cwd)
 	}
 
 	// Reserve a process table slot up front (zero Go-heap allocation).
@@ -218,6 +224,7 @@ func spawnELFInternal(name string, elfData []byte, args []string, stdFDs [3]*ope
 	p.brkCur = brkBase
 	p.brkMax = stackGuard
 	p.parentPID = parentPID
+	p.cwd = cwd
 	p.fds[0] = stdFDs[0]
 	p.fds[1] = stdFDs[1]
 	p.fds[2] = stdFDs[2]
