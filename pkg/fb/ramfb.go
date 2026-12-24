@@ -209,6 +209,40 @@ func (f *Framebuffer) Present() {
 	psci.DSB()
 }
 
+// PresentRect copies a clamped rectangular sub-region from the back buffer
+// to the live scanout front buffer for dirty-rect compositing.
+func (f *Framebuffer) PresentRect(x, y, w, h int) {
+	if w <= 0 || h <= 0 {
+		return
+	}
+	x0, y0 := x, y
+	x1, y1 := x+w, y+h
+	if x0 < 0 {
+		x0 = 0
+	}
+	if y0 < 0 {
+		y0 = 0
+	}
+	if x1 > f.Width {
+		x1 = f.Width
+	}
+	if y1 > f.Height {
+		y1 = f.Height
+	}
+	if x0 >= x1 || y0 >= y1 {
+		return
+	}
+	if x0 == 0 && x1 == f.Width {
+		copy(f.Front[y0*f.Width:y1*f.Width], f.Back[y0*f.Width:y1*f.Width])
+	} else {
+		for py := y0; py < y1; py++ {
+			row := py * f.Width
+			copy(f.Front[row+x0:row+x1], f.Back[row+x0:row+x1])
+		}
+	}
+	psci.DSB()
+}
+
 // Checksum returns a simple hash & non-black pixel count of the live front buffer
 // for automated graphical rendering verification tests.
 func (f *Framebuffer) Checksum() (hash uint64, nonBlack int) {
