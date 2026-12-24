@@ -135,36 +135,45 @@ func (io *cmdIO) errPrintln(s string) {
 	io.errPrintf("%s\n", s)
 }
 
-// streamLines reads lines from f (without trailing '\n', stripping '\r') and invokes fn.
-// Stops early if fn returns false.
-func streamLines(f vfs.File, fn func(line string) bool) error {
+// streamLines reads lines from f (without trailing '\n', stripping '\r') into a
+// fixed 4 KiB stack buffer (zero Go-heap churn per line, safe on infinite
+// newline-less streams like /dev/zero) and invokes fn. Stops early if fn returns false.
+func streamLines(f vfs.File, fn func(line []byte) bool) error {
 	var chunk [1024]byte
-	var lineBuf []byte
+	var lineBuf [4096]byte
+	lineLen := 0
 	for {
 		n, err := f.Read(chunk[:])
 		for i := 0; i < n; i++ {
 			b := chunk[i]
 			if b == '\n' {
-				ln := lineBuf
-				if len(ln) > 0 && ln[len(ln)-1] == '\r' {
-					ln = ln[:len(ln)-1]
+				end := lineLen
+				if end > 0 && lineBuf[end-1] == '\r' {
+					end--
 				}
-				if !fn(string(ln)) {
+				if !fn(lineBuf[:end]) {
 					return nil
 				}
-				lineBuf = lineBuf[:0]
+				lineLen = 0
 			} else {
-				lineBuf = append(lineBuf, b)
+				lineBuf[lineLen] = b
+				lineLen++
+				if lineLen == len(lineBuf) {
+					if !fn(lineBuf[:lineLen]) {
+						return nil
+					}
+					lineLen = 0
+				}
 			}
 		}
 		if err != nil {
 			if err == vfs.EOF {
-				if len(lineBuf) > 0 {
-					ln := lineBuf
-					if ln[len(ln)-1] == '\r' {
-						ln = ln[:len(ln)-1]
+				if lineLen > 0 {
+					end := lineLen
+					if lineBuf[end-1] == '\r' {
+						end--
 					}
-					fn(string(ln))
+					fn(lineBuf[:end])
 				}
 				return nil
 			}

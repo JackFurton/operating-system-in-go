@@ -514,13 +514,20 @@ func (s *Shell) execPipeline(cmds []cmdSpec) int {
 			ch.Send(code)
 		})
 		if tid == 0 {
-			// Task table full fallback: run stage inline (safe for <= 4 KiB output).
-			code := s.execSingle(&cmdCopy, stageIn, stageOut)
-			_ = stageOut.Close()
-			if stageIn != nil {
-				_ = stageIn.Close()
+			// Task table full: cleanly tear down already-spawned upstream stages
+			// and close all remaining pipe ends so PMM pages are freed without deadlocking.
+			kfmt.Println("shell: pipeline failed (task table full)")
+			if idx > 0 {
+				_ = readers[idx-1].Close()
 			}
-			ch.Send(code)
+			for j := idx; j < n-1; j++ {
+				_ = writers[j].Close()
+				_ = readers[j].Close()
+			}
+			for j := 0; j < idx; j++ {
+				doneChans[j].Recv()
+			}
+			return 1
 		}
 	}
 

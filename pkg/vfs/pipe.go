@@ -47,16 +47,23 @@ func (e *pipeEnd) Read(p []byte) (int, error) {
 	if e.isWrite {
 		return 0, ErrInvalid
 	}
-	if e.closed {
-		return 0, ErrClosed
-	}
+	st := e.st
 	if len(p) == 0 {
+		st.lock.Lock()
+		closed := e.closed || st.rClosed
+		st.lock.Unlock()
+		if closed {
+			return 0, ErrClosed
+		}
 		return 0, nil
 	}
 
-	st := e.st
 	for {
 		st.lock.Lock()
+		if e.closed || st.rClosed {
+			st.lock.Unlock()
+			return 0, ErrClosed
+		}
 		if st.count > 0 {
 			n := len(p)
 			if n > st.count {
@@ -89,17 +96,28 @@ func (e *pipeEnd) Write(p []byte) (int, error) {
 	if !e.isWrite {
 		return 0, ErrInvalid
 	}
-	if e.closed {
-		return 0, ErrClosed
-	}
+	st := e.st
 	if len(p) == 0 {
+		st.lock.Lock()
+		closed := e.closed || st.wClosed
+		rClosed := st.rClosed
+		st.lock.Unlock()
+		if closed {
+			return 0, ErrClosed
+		}
+		if rClosed {
+			return 0, ErrBrokenPipe
+		}
 		return 0, nil
 	}
 
-	st := e.st
 	written := 0
 	for written < len(p) {
 		st.lock.Lock()
+		if e.closed || st.wClosed {
+			st.lock.Unlock()
+			return written, ErrClosed
+		}
 		if st.rClosed {
 			st.lock.Unlock()
 			return written, ErrBrokenPipe
@@ -135,23 +153,24 @@ func (e *pipeEnd) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (e *pipeEnd) Stat() (FileInfo, error) {
+	e.st.lock.Lock()
 	if e.closed {
+		e.st.lock.Unlock()
 		return FileInfo{}, ErrClosed
 	}
-	e.st.lock.Lock()
 	sz := uint32(e.st.count)
 	e.st.lock.Unlock()
 	return FileInfo{Name: "pipe", Type: TypePipe, Size: sz}, nil
 }
 
 func (e *pipeEnd) Close() error {
+	st := e.st
+	st.lock.Lock()
 	if e.closed {
+		st.lock.Unlock()
 		return nil
 	}
 	e.closed = true
-
-	st := e.st
-	st.lock.Lock()
 	if e.isWrite {
 		st.wClosed = true
 	} else {

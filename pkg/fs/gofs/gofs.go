@@ -627,24 +627,34 @@ func (fs *FS) setFileBlockLocked(in *inode, logical int, physBlk uint32) error {
 		return nil
 	}
 	indBuf := fs.scratchSliceB()
-	if in.indirect == 0 {
-		indBlk, ok := fs.allocDataBlockLocked()
+	indBlk := in.indirect
+	newlyAlloc := false
+	if indBlk == 0 {
+		var ok bool
+		indBlk, ok = fs.allocDataBlockLocked()
 		if !ok {
 			return vfs.ErrNoSpace
 		}
 		for i := range indBuf {
 			indBuf[i] = 0
 		}
-		in.indirect = indBlk
+		newlyAlloc = true
 	} else {
-		if !fs.readBlockCachedLocked(in.indirect, indBuf) {
+		if !fs.readBlockCachedLocked(indBlk, indBuf) {
 			return vfs.ErrIO
 		}
 	}
 	off := (logical - MaxDirectBlocks) * 4
 	putU32(indBuf[off:off+4], physBlk)
-	if !fs.writeBlockCachedLocked(in.indirect, indBuf) {
+	if !fs.writeBlockCachedLocked(indBlk, indBuf) {
+		if newlyAlloc {
+			fs.invalidateCacheBlockLocked(indBlk)
+			fs.setBlockUsedLocked(indBlk, false)
+		}
 		return vfs.ErrIO
+	}
+	if newlyAlloc {
+		in.indirect = indBlk
 	}
 	return nil
 }
@@ -1023,13 +1033,13 @@ func (fs *FS) Rename(oldPath, newPath string) error {
 
 	oldClean := vfs.CleanPath(oldPath)
 	newClean := vfs.CleanPath(newPath)
-	if oldClean == newClean {
-		return nil
-	}
 
 	oldIdx, err := fs.lookupLocked(oldClean)
 	if err != nil {
 		return err
+	}
+	if oldClean == newClean {
+		return nil
 	}
 	if oldIdx == 0 {
 		return vfs.ErrInvalidPath
@@ -1245,7 +1255,7 @@ func (f *gofsFile) Write(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	if f.pos+int64(len(p)) > MaxFileSize {
+	if f.pos > MaxFileSize || int64(len(p)) > MaxFileSize-f.pos {
 		return 0, vfs.ErrNoSpace
 	}
 
@@ -1263,16 +1273,14 @@ func (f *gofsFile) Write(p []byte) (int, error) {
 		if !ok {
 			return written, vfs.ErrIO
 		}
+		newlyAlloc := false
 		if phys == 0 {
 			var aok bool
 			phys, aok = f.fs.allocDataBlockLocked()
 			if !aok {
 				return written, vfs.ErrNoSpace
 			}
-			if err := f.fs.setFileBlockLocked(in, logical, phys); err != nil {
-				f.fs.setBlockUsedLocked(phys, false)
-				return written, err
-			}
+			newlyAlloc = true
 			for i := range blk {
 				blk[i] = 0
 			}
@@ -1284,7 +1292,18 @@ func (f *gofsFile) Write(p []byte) (int, error) {
 
 		copy(blk[blkOff:blkOff+chunk], p[written:written+chunk])
 		if !f.fs.writeBlockCachedLocked(phys, blk) {
+			if newlyAlloc {
+				f.fs.invalidateCacheBlockLocked(phys)
+				f.fs.setBlockUsedLocked(phys, false)
+			}
 			return written, vfs.ErrIO
+		}
+		if newlyAlloc {
+			if err := f.fs.setFileBlockLocked(in, logical, phys); err != nil {
+				f.fs.invalidateCacheBlockLocked(phys)
+				f.fs.setBlockUsedLocked(phys, false)
+				return written, err
+			}
 		}
 
 		f.pos += int64(chunk)

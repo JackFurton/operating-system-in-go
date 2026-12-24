@@ -246,6 +246,8 @@ func splitChains(line string) ([]rawChainItem, error) {
 			seg := trimWS(line[start:i])
 			if seg != "" {
 				items = append(items, rawChainItem{text: seg, cond: nextCond})
+			} else if nextCond == "&&" {
+				return nil, errors.New("syntax error: unexpected end of command after '&&'")
 			}
 			return items, nil
 		}
@@ -280,6 +282,8 @@ func splitChains(line string) ([]rawChainItem, error) {
 	seg := trimWS(line[start:])
 	if seg != "" {
 		items = append(items, rawChainItem{text: seg, cond: nextCond})
+	} else if nextCond == "&&" {
+		return nil, errors.New("syntax error: unexpected end of command after '&&'")
 	}
 	return items, nil
 }
@@ -340,14 +344,14 @@ func parseCommandLine(line string, getenv func(string) string) ([]pipelineSpec, 
 			curCmd.appendOut = true
 
 		case tokPipe:
+			if len(curCmd.args) == 0 {
+				return nil, errors.New("syntax error: unexpected '|'")
+			}
 			if err := flushCmd(); err != nil {
 				return nil, err
 			}
-			if len(curPipe.cmds) == 0 {
-				return nil, errors.New("syntax error: unexpected '|'")
-			}
-			if i+1 >= len(toks) {
-				return nil, errors.New("syntax error: trailing '|'")
+			if i+1 >= len(toks) || toks[i+1].kind == tokPipe || toks[i+1].kind == tokSemi || toks[i+1].kind == tokAnd {
+				return nil, errors.New("syntax error: expected command after '|'")
 			}
 
 		case tokSemi, tokAnd:

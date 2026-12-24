@@ -502,6 +502,10 @@ func (s *Shell) cmdCP(args []string, io *cmdIO) int {
 			dst = vfs.CleanPath(dst + "/" + base)
 		}
 	}
+	if src == dst {
+		io.errPrintf("cp: '%s' and '%s' are the same file\n", src, dst)
+		return 1
+	}
 	inF, err := vfs.Open(src, vfs.O_RDONLY)
 	if err != nil {
 		io.errPrintf("cp: %s: %s\n", src, err.Error())
@@ -682,9 +686,9 @@ func (s *Shell) cmdGrep(args []string, io *cmdIO) int {
 	grepFile := func(f vfs.File, label string) {
 		lineNum := 0
 		matchCount := 0
-		_ = streamLines(f, func(ln string) bool {
+		_ = streamLines(f, func(ln []byte) bool {
 			lineNum++
-			ok := containsSubstr(ln, pat, ignoreCase)
+			ok := containsSubstrBytes(ln, pat, ignoreCase)
 			if invert {
 				ok = !ok
 			}
@@ -698,7 +702,8 @@ func (s *Shell) cmdGrep(args []string, io *cmdIO) int {
 					if showNum {
 						io.printf("%d:", lineNum)
 					}
-					io.println(ln)
+					io.writeBytes(ln)
+					io.writeBytes([]byte{'\n'})
 				}
 			}
 			return !io.broken
@@ -882,10 +887,11 @@ func (s *Shell) cmdHead(args []string, io *cmdIO) int {
 			return
 		}
 		seen := 0
-		_ = streamLines(f, func(ln string) bool {
-			io.println(ln)
+		_ = streamLines(f, func(ln []byte) bool {
+			io.writeBytes(ln)
+			io.writeBytes([]byte{'\n'})
 			seen++
-			return seen < limit
+			return seen < limit && !io.broken
 		})
 	}
 
@@ -932,10 +938,11 @@ func (s *Shell) cmdTail(args []string, io *cmdIO) int {
 		if limit == 0 {
 			return
 		}
-		ring := make([]string, limit)
+		ring := make([][]byte, limit)
 		count := 0
-		_ = streamLines(f, func(ln string) bool {
-			ring[count%limit] = ln
+		_ = streamLines(f, func(ln []byte) bool {
+			slot := count % limit
+			ring[slot] = append(ring[slot][:0], ln...)
 			count++
 			return true
 		})
@@ -943,8 +950,9 @@ func (s *Shell) cmdTail(args []string, io *cmdIO) int {
 		if count > limit {
 			start = count - limit
 		}
-		for i := start; i < count; i++ {
-			io.println(ring[i%limit])
+		for i := start; i < count && !io.broken; i++ {
+			io.writeBytes(ring[i%limit])
+			io.writeBytes([]byte{'\n'})
 		}
 	}
 
@@ -1417,6 +1425,33 @@ func lowerASCII(c byte) byte {
 }
 
 func containsSubstr(s, pat string, ignoreCase bool) bool {
+	if len(pat) == 0 {
+		return true
+	}
+	if len(pat) > len(s) {
+		return false
+	}
+	for i := 0; i <= len(s)-len(pat); i++ {
+		match := true
+		for j := 0; j < len(pat); j++ {
+			a, b := s[i+j], pat[j]
+			if ignoreCase {
+				a = lowerASCII(a)
+				b = lowerASCII(b)
+			}
+			if a != b {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
+func containsSubstrBytes(s []byte, pat string, ignoreCase bool) bool {
 	if len(pat) == 0 {
 		return true
 	}
