@@ -320,6 +320,8 @@ func (d *Desktop) webNavigate(raw string, pushHist bool) {
 		return
 	}
 	if len(u) >= 7 && eqFoldPrefix(u, "http://") {
+		// Normalize scheme to lowercase "http://" for pkg/net.HTTPGet.
+		copy(webState.urlBuf[:7], "http://")
 		d.webStartHTTPFetch(webState.urlBuf[:webState.urlLen])
 		d.markDirtyWindow(appBrowser)
 		return
@@ -593,6 +595,10 @@ func (d *Desktop) pollBrowserFetch() {
 		return
 	}
 	webState.fetchDone = false
+	if webState.respGen != webState.reqGen {
+		webState.fetchLock.Unlock()
+		return
+	}
 	code := webState.respStatus
 	totalBytes := webState.respTotalBytes
 	bodyLen := webState.respBodyLen
@@ -849,6 +855,8 @@ func (d *Desktop) webRenderHTML(data []byte) {
 				}
 				if i+2 < len(data) {
 					i += 3
+				} else {
+					i = len(data)
 				}
 				continue
 			}
@@ -1041,6 +1049,9 @@ func decodeHTMLEntity(ent []byte) (byte, bool) {
 	if len(ent) >= 2 && ent[0] == '#' {
 		val := 0
 		if ent[1] == 'x' || ent[1] == 'X' {
+			if len(ent) < 3 {
+				return 0, false
+			}
 			for i := 2; i < len(ent); i++ {
 				c := ent[i]
 				var d int
@@ -1055,6 +1066,9 @@ func decodeHTMLEntity(ent []byte) (byte, bool) {
 					return 0, false
 				}
 				val = val*16 + d
+				if val > 0x10FFFF {
+					return 0, false
+				}
 			}
 		} else {
 			for i := 1; i < len(ent); i++ {
@@ -1062,6 +1076,9 @@ func decodeHTMLEntity(ent []byte) (byte, bool) {
 					return 0, false
 				}
 				val = val*10 + int(ent[i]-'0')
+				if val > 0x10FFFF {
+					return 0, false
+				}
 			}
 		}
 		if val >= 0x20 && val < 0x7F {

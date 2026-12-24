@@ -279,6 +279,7 @@ func (d *Desktop) edEnsureCursorVisible(w *Window) {
 	if edState.scrollX < 0 {
 		edState.scrollX = 0
 	}
+	d.edClampScroll(w)
 }
 
 func (d *Desktop) edClampScroll(w *Window) {
@@ -465,7 +466,14 @@ func (d *Desktop) drawEditor(w *Window) {
 		}
 		thumbY := trackY
 		if maxScroll > 0 {
-			thumbY = trackY + ((trackH - thumbH) * edState.scrollY) / maxScroll
+			sy := edState.scrollY
+			if sy < 0 {
+				sy = 0
+			}
+			if sy > maxScroll {
+				sy = maxScroll
+			}
+			thumbY = trackY + ((trackH - thumbH) * sy) / maxScroll
 		}
 		thumbCol := colSurface2
 		if w.ID == d.focusedWin {
@@ -647,6 +655,7 @@ func (d *Desktop) handleEditorKey(k int, mods uint8) {
 			edState.curLine = edState.lineCount - 1
 		}
 		edState.scrollY += step
+		d.edClampScroll(w)
 		if edState.curCol > edState.lineLen[edState.curLine] {
 			edState.curCol = edState.lineLen[edState.curLine]
 		}
