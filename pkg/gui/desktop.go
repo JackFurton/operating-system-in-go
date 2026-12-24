@@ -37,6 +37,7 @@ type Desktop struct {
 	wins       [numApps]Window
 	zOrder     [numApps]int
 	focusedWin int
+	menuOpen   bool
 
 	// Pointer & window dragging state.
 	ptrX      int
@@ -119,6 +120,8 @@ func New(framebuf *fb.Framebuffer, kbd *virtio.InputDevice, version string) *Des
 		rngState:    0x9E3779B97F4A7C15 ^ psci.CounterTicks(),
 	}
 	d := &defaultDesktop
+	edState.loaded = false
+	webState.loaded = false
 	d.initWindows()
 	d.seedGliderGun()
 	d.resetSnake()
@@ -194,6 +197,10 @@ func (d *Desktop) compositeDirty() {
 				d.drawFileManager(w)
 			case appTerm:
 				d.drawTerminal(w)
+			case appEditor:
+				d.drawEditor(w)
+			case appBrowser:
+				d.drawBrowser(w)
 			}
 		}
 	}
@@ -202,6 +209,15 @@ func (d *Desktop) compositeDirty() {
 	if dy1 > d.taskbarY() {
 		c.SetClip(dx0, dy0, dw, dh)
 		d.drawTaskbar()
+	}
+
+	// 3b. Draw floating GoOS Start/Launcher menu popup on top of windows & taskbar.
+	if d.menuOpen {
+		mx, my, mw, mh := d.startMenuRect()
+		if rectsOverlap(mx-1, my-1, mx+mw+9, my+mh+11, dx0, dy0, dx1, dy1) {
+			c.SetClip(dx0, dy0, dw, dh)
+			d.drawStartMenu()
+		}
 	}
 
 	// 4. Draw crisp software arrow cursor on top of everything.
@@ -292,10 +308,25 @@ func (d *Desktop) RunDaemon() {
 					d.markDirtyWindow(appTerm)
 				}
 			}
-			if d.focusedWin == appTerm && now-d.lastBlinkMs >= 500 {
+		}
+
+		// 6b. Poll async background HTTP browser fetch completion.
+		d.pollBrowserFetch()
+
+		// 6c. Cursor blink (2 Hz) for whichever text-input window is focused.
+		if now-d.lastBlinkMs >= 500 {
+			if d.focusedWin == appTerm && d.wins[appTerm].Open && !d.wins[appTerm].Minimized {
 				d.lastBlinkMs = now
 				d.cursorBlink = !d.cursorBlink
 				d.markDirtyWindow(appTerm)
+			} else if d.focusedWin == appEditor && d.wins[appEditor].Open && !d.wins[appEditor].Minimized {
+				d.lastBlinkMs = now
+				d.cursorBlink = !d.cursorBlink
+				d.markDirtyWindow(appEditor)
+			} else if d.focusedWin == appBrowser && webState.urlFocused && d.wins[appBrowser].Open && !d.wins[appBrowser].Minimized {
+				d.lastBlinkMs = now
+				d.cursorBlink = !d.cursorBlink
+				d.markDirtyWindow(appBrowser)
 			}
 		}
 
@@ -350,7 +381,7 @@ func (d *Desktop) RunInteractiveSerial() {
 	d.serialLock.Unlock()
 
 	kfmt.Println("[gui] Serial keyboard attached to GoOS Window Manager.")
-	kfmt.Println("[gui] Keys: 1-5 open/focus apps, Tab cycle window, WASD/arrows in Snake, Q/Esc exit.")
+	kfmt.Println("[gui] Keys: 1-7 open/focus apps, Tab cycle window, WASD/arrows in Snake, Q/Esc exit.")
 	for {
 		c, ok := uart.TryReadChar()
 		if !ok {
@@ -395,6 +426,14 @@ func (d *Desktop) handlePointer(ps virtio.PointerData) {
 	if d.ptrX != oldX || d.ptrY != oldY {
 		d.markDirtyCursor(oldX, oldY)
 		d.markDirtyCursor(d.ptrX, d.ptrY)
+
+		// Update hover highlight on Start Menu popup when open.
+		if d.menuOpen {
+			mx, my, mw, mh := d.startMenuRect()
+			if pointInRect(oldX, oldY, mx, my, mw, mh) || pointInRect(d.ptrX, d.ptrY, mx, my, mw, mh) {
+				d.markDirtyStartMenu()
+			}
+		}
 
 		// Update hover highlight on taskbar if pointer entered/left/moved inside it.
 		if oldY >= d.taskbarY() || d.ptrY >= d.taskbarY() {
@@ -446,8 +485,21 @@ func (d *Desktop) handlePointer(ps virtio.PointerData) {
 		d.dragWin = -1
 	}
 
-	// Left button pressed -> taskbar, window chrome, or window client click.
+	// Left button pressed -> Start Menu, taskbar, window chrome, or window client click.
 	if ps.Pressed&virtio.BtnLeft != 0 {
+		if d.menuOpen {
+			mx, my, mw, mh := d.startMenuRect()
+			if pointInRect(d.ptrX, d.ptrY, mx, my, mw, mh) {
+				d.handleStartMenuClick(d.ptrX, d.ptrY)
+				return
+			}
+			bx, by, bw, bh := d.taskbarBrandRect()
+			if pointInRect(d.ptrX, d.ptrY, bx, by, bw, bh) {
+				d.toggleStartMenu()
+				return
+			}
+			d.closeStartMenu()
+		}
 		if d.ptrY >= d.taskbarY() {
 			d.handleTaskbarClick(d.ptrX, d.ptrY)
 		} else if wid := d.windowAt(d.ptrX, d.ptrY); wid >= 0 {
@@ -479,6 +531,10 @@ func (d *Desktop) handlePointer(ps virtio.PointerData) {
 						d.handleSnakeClick(w, d.ptrX, d.ptrY)
 					case appLife:
 						d.handleLifeClick(w, d.ptrX, d.ptrY)
+					case appEditor:
+						d.handleEditorClick(w, d.ptrX, d.ptrY)
+					case appBrowser:
+						d.handleBrowserClick(w, d.ptrX, d.ptrY)
 					}
 				}
 			}
@@ -499,10 +555,15 @@ func (d *Desktop) handlePointer(ps virtio.PointerData) {
 		if target < 0 {
 			target = d.focusedWin
 		}
-		if target == appTerm {
+		switch target {
+		case appTerm:
 			d.handleTermWheel(ps.Wheel)
-		} else if target == appFiles {
+		case appFiles:
 			d.handleFilesWheel(&d.wins[appFiles], d.ptrX, d.ptrY, ps.Wheel)
+		case appEditor:
+			d.handleEditorWheel(&d.wins[appEditor], ps.Wheel)
+		case appBrowser:
+			d.handleBrowserWheel(&d.wins[appBrowser], ps.Wheel)
 		}
 	}
 }
@@ -510,57 +571,101 @@ func (d *Desktop) handlePointer(ps virtio.PointerData) {
 func (d *Desktop) handleKey(k int, mods uint8) {
 	// Global shortcuts that work regardless of focused window.
 	if k == virtio.KeyTab {
+		d.closeStartMenu()
 		d.cycleFocus()
 		return
 	}
 	if mods&virtio.ModAlt != 0 {
 		switch k {
 		case '1':
+			d.closeStartMenu()
 			d.focusWindow(appSysMon)
 			return
 		case '2':
+			d.closeStartMenu()
 			d.focusWindow(appSnake)
 			return
 		case '3':
+			d.closeStartMenu()
 			d.focusWindow(appLife)
 			return
 		case '4':
+			d.closeStartMenu()
 			d.focusWindow(appFiles)
 			return
 		case '5':
+			d.closeStartMenu()
 			d.focusWindow(appTerm)
+			return
+		case '6':
+			d.closeStartMenu()
+			d.focusWindow(appEditor)
+			return
+		case '7':
+			d.closeStartMenu()
+			d.focusWindow(appBrowser)
 			return
 		}
 	}
 
-	// Esc always returns focus to System Monitor (Overview).
+	// Esc closes Start Menu, unfocuses Browser URL bar, or returns focus to System Monitor.
 	if k == virtio.KeyEsc {
+		if d.menuOpen {
+			d.closeStartMenu()
+			return
+		}
+		if d.focusedWin == appBrowser && webState.urlFocused {
+			webState.urlFocused = false
+			d.markDirtyWindow(appBrowser)
+			return
+		}
 		d.focusWindow(appSysMon)
 		return
 	}
 
-	// When Terminal is focused, route typing directly to the shell.
+	// Text-capturing windows receive direct keyboard input before app-switching digits.
 	if d.focusedWin == appTerm && d.wins[appTerm].Open && !d.wins[appTerm].Minimized {
 		d.handleTermKey(k, mods)
 		return
 	}
+	if d.focusedWin == appEditor && d.wins[appEditor].Open && !d.wins[appEditor].Minimized {
+		d.handleEditorKey(k, mods)
+		return
+	}
+	if d.focusedWin == appBrowser && webState.urlFocused && d.wins[appBrowser].Open && !d.wins[appBrowser].Minimized {
+		d.handleBrowserKey(k, mods)
+		return
+	}
 
-	// Number keys 1-5 focus / reopen the 5 apps when Terminal is not capturing text.
+	// Number keys 1-7 focus / reopen the 7 apps when no text field is capturing typing.
 	switch k {
 	case '1':
+		d.closeStartMenu()
 		d.focusWindow(appSysMon)
 		return
 	case '2':
+		d.closeStartMenu()
 		d.focusWindow(appSnake)
 		return
 	case '3':
+		d.closeStartMenu()
 		d.focusWindow(appLife)
 		return
 	case '4':
+		d.closeStartMenu()
 		d.focusWindow(appFiles)
 		return
 	case '5':
+		d.closeStartMenu()
 		d.focusWindow(appTerm)
+		return
+	case '6':
+		d.closeStartMenu()
+		d.focusWindow(appEditor)
+		return
+	case '7':
+		d.closeStartMenu()
+		d.focusWindow(appBrowser)
 		return
 	}
 
@@ -572,6 +677,8 @@ func (d *Desktop) handleKey(k int, mods uint8) {
 		d.handleLifeKey(k)
 	case appFiles:
 		d.handleFilesKey(k)
+	case appBrowser:
+		d.handleBrowserKey(k, mods)
 	case appSysMon:
 		if k == 'r' || k == 'R' {
 			d.sampleMetrics()
