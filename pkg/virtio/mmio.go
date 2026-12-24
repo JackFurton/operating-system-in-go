@@ -7,8 +7,11 @@ import (
 	"unsafe"
 
 	"github.com/JackFurton/operating-system-in-go/pkg/gic"
+	"github.com/JackFurton/operating-system-in-go/pkg/ksync"
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
+	"github.com/JackFurton/operating-system-in-go/pkg/sched"
+	"github.com/JackFurton/operating-system-in-go/pkg/trap"
 )
 
 const (
@@ -71,6 +74,36 @@ type Transport struct {
 	IRQ      uint32
 	DeviceID uint32
 	Version  uint32
+
+	ackLock    uint32
+	irqLock    ksync.SpinLock
+	irqEnabled bool
+	irqSeq     uint64
+	irqHandler func()
+}
+
+// Transport returns the underlying VirtIO MMIO transport for a BlockDevice.
+func (b *BlockDevice) Transport() *Transport {
+	if b == nil {
+		return nil
+	}
+	return b.trans
+}
+
+// Transport returns the underlying VirtIO MMIO transport for a NetDevice.
+func (n *NetDevice) Transport() *Transport {
+	if n == nil {
+		return nil
+	}
+	return n.trans
+}
+
+// Transport returns the underlying VirtIO MMIO transport for an InputDevice.
+func (d *InputDevice) Transport() *Transport {
+	if d == nil {
+		return nil
+	}
+	return d.trans
 }
 
 // ReadReg32 performs a volatile 32-bit MMIO read from this VirtIO device.
@@ -201,13 +234,97 @@ func (t *Transport) SetDriverOK() {
 	psci.DSB()
 }
 
-// AckInterrupt acknowledges pending VirtIO device interrupts.
+// AckInterrupt acknowledges pending VirtIO device interrupts atomically across SMP/IRQs.
 func (t *Transport) AckInterrupt() uint32 {
+	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&t.ackLock)
 	st := t.ReadReg32(RegInterruptStatus)
 	if st != 0 {
 		t.WriteReg32(RegInterruptACK, st)
+		psci.DSB()
 	}
+	mm.RawSpinUnlock(&t.ackLock)
+	psci.RestoreIRQs(state)
 	return st
+}
+
+// IRQWaitKey returns the scheduler wait-queue key signalled on VirtIO interrupts.
+func (t *Transport) IRQWaitKey() uintptr {
+	return uintptr(unsafe.Pointer(&t.irqSeq))
+}
+
+// EnableIRQ registers an interrupt handler for this VirtIO MMIO slot's GIC SPI
+// (48 + Slot), routes the SPI to Core 0, and unmasks it in the GICv2 Distributor.
+// The transport automatically acknowledges the level-triggered VirtIO interrupt
+// status register before GICC_EOIR and wakes any tasks waiting in WaitIRQ().
+// Safe alongside existing polling drivers (blk.go, net.go, input.go).
+func (t *Transport) EnableIRQ(handler func()) {
+	t.irqLock.Lock()
+	t.irqHandler = handler
+	t.irqEnabled = true
+	t.AckInterrupt()
+	t.irqLock.Unlock()
+
+	trap.RegisterIRQ(t.IRQ, t.handleIRQ)
+	gic.SetTargetCPU(t.IRQ, 1<<0)
+	gic.EnableIRQ(t.IRQ)
+}
+
+// DisableIRQ masks this VirtIO slot's GIC SPI and removes its trap handler.
+func (t *Transport) DisableIRQ() {
+	gic.DisableIRQ(t.IRQ)
+	trap.UnregisterIRQ(t.IRQ)
+
+	t.irqLock.Lock()
+	t.irqEnabled = false
+	t.irqHandler = nil
+	t.irqLock.Unlock()
+
+	sched.WakeAll(t.IRQWaitKey())
+}
+
+// IRQCount returns the monotonic count of GIC interrupts delivered for this transport.
+func (t *Transport) IRQCount() uint64 {
+	t.irqLock.Lock()
+	n := t.irqSeq
+	t.irqLock.Unlock()
+	return n
+}
+
+// WaitIRQ blocks the calling task on the scheduler wait-queue until the transport's
+// interrupt sequence number advances past sinceSeq, returning the new sequence count.
+// If EnableIRQ has not been called, yields once and returns the current sequence.
+func (t *Transport) WaitIRQ(sinceSeq uint64) uint64 {
+	for {
+		t.irqLock.Lock()
+		if !t.irqEnabled {
+			seq := t.irqSeq
+			t.irqLock.Unlock()
+			sched.Yield()
+			return seq
+		}
+		if t.irqSeq != sinceSeq {
+			seq := t.irqSeq
+			t.irqLock.Unlock()
+			return seq
+		}
+		t.irqLock.SleepOn(t.IRQWaitKey())
+	}
+}
+
+func (t *Transport) handleIRQ() {
+	// Acknowledge the level-triggered VirtIO interrupt line BEFORE GICC_EOIR.
+	st := t.AckInterrupt()
+
+	t.irqLock.Lock()
+	t.irqSeq++
+	h := t.irqHandler
+	t.irqLock.Unlock()
+
+	sched.WakeAll(t.IRQWaitKey())
+	if st != 0 && h != nil {
+		h()
+	}
 }
 
 // VirtqDesc is a 16-byte split virtqueue descriptor.
