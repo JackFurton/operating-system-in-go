@@ -23,7 +23,9 @@ type NetDevice struct {
 	rxBase  uintptr // 8 contiguous pages (16 x 2048 B buffers)
 	txPage  uintptr // 1 page (single 2048 B TX buffer)
 	mac     [6]byte
+	rxLock  ksync.SpinLock
 	txLock  ksync.SpinLock
+	txBusy  bool
 	rxCount uint64
 	txCount uint64
 }
@@ -96,15 +98,34 @@ func (n *NetDevice) MAC() [6]byte { return n.mac }
 func (n *NetDevice) Slot() int { return n.trans.Slot }
 
 // Stats returns total RX and TX packet counts.
-func (n *NetDevice) Stats() (rx, tx uint64) { return n.rxCount, n.txCount }
+func (n *NetDevice) Stats() (rx, tx uint64) {
+	n.rxLock.Lock()
+	rx = n.rxCount
+	n.rxLock.Unlock()
+	n.txLock.Lock()
+	tx = n.txCount
+	n.txLock.Unlock()
+	return rx, tx
+}
 
 // SendPacket transmits a raw Ethernet frame (up to 1514 bytes).
+// Serializes full DMA submission and completion via txBusy so concurrent
+// callers (e.g. netd + shell/TCP clients) can never clobber descriptor 0 / txPage.
 func (n *NetDevice) SendPacket(frame []byte) bool {
 	if len(frame) == 0 || len(frame)+netHdrSize > netBufStride {
 		return false
 	}
 
-	n.txLock.Lock()
+	for {
+		n.txLock.Lock()
+		if !n.txBusy {
+			n.txBusy = true
+			break
+		}
+		n.txLock.Unlock()
+		sched.Yield()
+	}
+
 	txSlice := unsafe.Slice((*byte)(unsafe.Pointer(n.txPage)), netHdrSize+len(frame))
 	for i := 0; i < netHdrSize; i++ {
 		txSlice[i] = 0
@@ -129,6 +150,7 @@ func (n *NetDevice) SendPacket(frame []byte) bool {
 	n.txq.LastUsedIdx = expected
 	n.trans.AckInterrupt()
 	n.txCount++
+	n.txBusy = false
 	n.txLock.Unlock()
 	return true
 }
@@ -136,6 +158,9 @@ func (n *NetDevice) SendPacket(frame []byte) bool {
 // TryRecvPacket checks for a received Ethernet frame, copies it into dst
 // (stripping the 12-byte VirtIO net header), and recycles the RX buffer.
 func (n *NetDevice) TryRecvPacket(dst []byte) (int, bool) {
+	n.rxLock.Lock()
+	defer n.rxLock.Unlock()
+
 	q := n.rxq
 	if q.LastUsedIdx == q.UsedIdxVolatile() {
 		return 0, false

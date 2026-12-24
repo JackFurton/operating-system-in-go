@@ -1,12 +1,14 @@
-// Package net implements GoOS's pure-Go bare-metal network stack over VirtIO-Net:
-// Ethernet, ARP, IPv4, ICMP (ping + echo reply), and a TCP HTTP/1.0 server on port 80.
+// Package net implements GoOS's pure-Go bare-metal TCP/IP network stack over VirtIO-Net:
+// Ethernet, ARP, IPv4, ICMP (ping + echo reply), UDP, RFC-1035 DNS resolver,
+// segmented RFC-793 TCP with retransmission + outbound DialTCP, and an HTTP client & server.
 package net
 
 import (
-	"github.com/JackFurton/operating-system-in-go/pkg/mm"
+	"errors"
+
+	"github.com/JackFurton/operating-system-in-go/pkg/ksync"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
-	"github.com/JackFurton/operating-system-in-go/pkg/vfs"
 	"github.com/JackFurton/operating-system-in-go/pkg/virtio"
 )
 
@@ -16,95 +18,169 @@ const (
 
 	ipProtoICMP byte = 1
 	ipProtoTCP  byte = 6
-
-	tcpFlagFIN byte = 0x01
-	tcpFlagSYN byte = 0x02
-	tcpFlagRST byte = 0x04
-	tcpFlagPSH byte = 0x08
-	tcpFlagACK byte = 0x10
+	ipProtoUDP  byte = 17
 
 	httpPort uint16 = 80
+
+	maxARPEntries = 16
+	maxEthFrame   = 1514
 )
 
 var (
 	// Standard QEMU user-mode networking (SLIRP) addresses.
-	LocalIP   = [4]byte{10, 0, 2, 15}
-	GatewayIP = [4]byte{10, 0, 2, 2}
-	bcastMAC  = [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+	LocalIP     = [4]byte{10, 0, 2, 15}
+	GatewayIP   = [4]byte{10, 0, 2, 2}
+	DNSServerIP = [4]byte{10, 0, 2, 3}
+	bcastMAC    = [6]byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+
+	// Standard network errors.
+	ErrNoNetwork         = errors.New("network stack not initialized")
+	ErrTimeout           = errors.New("network operation timed out")
+	ErrClosed            = errors.New("connection closed")
+	ErrReset             = errors.New("connection reset by peer")
+	ErrNoRoute           = errors.New("failed to resolve next-hop MAC via ARP")
+	ErrConnFull          = errors.New("no free socket slots available")
+	ErrDNSFailed         = errors.New("DNS resolution failed")
+	ErrBadURL            = errors.New("invalid HTTP URL")
+	ErrUnsupportedScheme = errors.New("unsupported URL scheme (only http:// is supported)")
 )
 
 type arpEntry struct {
-	ip    [4]byte
-	mac   [6]byte
-	valid bool
+	ip       [4]byte
+	mac      [6]byte
+	lastUsed uint64
+	valid    bool
 }
 
-type tcpConn struct {
-	active     bool
-	remoteIP   [4]byte
-	remoteMAC  [6]byte
-	remotePort uint16
-	localPort  uint16
-	seq        uint32
-	ack        uint32
-	responded  bool
-}
-
-// Stack owns the VirtIO NIC, ARP cache, ping state, and HTTP/1.0 TCP server.
+// Stack owns the VirtIO NIC, ARP cache, ping state, UDP sockets, and TCP/HTTP engine.
 type Stack struct {
-	Dev       *virtio.NetDevice
-	Version   string
-	arpTable  [8]arpEntry
-	conns     [8]tcpConn
-	ipID      uint16
-	httpCount uint64
+	Dev     *virtio.NetDevice
+	Version string
 
+	lock   ksync.SpinLock
+	txBusy bool
+
+	arpTable      [maxARPEntries]arpEntry
+	conns         [maxTCPConns]TCPConn
+	udpSocks      [maxUDPSocks]udpSocket
+	ipID          uint16
+	nextEphemeral uint16
+	dnsTxID       uint16
+	httpCount     uint64
+
+	pingBusy    bool
 	pingWaiting bool
 	pingSeq     uint16
 	pingGot     bool
 	pingRTTMs   uint64
 	pingSentMs  uint64
+
+	// Reusable packet buffers (stored in BSS via defaultStack, avoiding leaking-heap churn).
+	rxBuf      [1600]byte
+	txFrame    [maxEthFrame]byte
+	httpReqBuf [2048]byte
 }
 
-var activeStack *Stack
+var (
+	defaultStack Stack
+	activeStack  *Stack
+)
 
 // Init creates and registers the global GoOS network stack.
 func Init(dev *virtio.NetDevice, version string) *Stack {
-	s := &Stack{
-		Dev:     dev,
-		Version: version,
-		ipID:    1,
+	defaultStack = Stack{
+		Dev:           dev,
+		Version:       version,
+		ipID:          1,
+		nextEphemeral: 49152,
+		dnsTxID:       0x474F,
 	}
-	activeStack = s
-	return s
+	for i := range defaultStack.conns {
+		defaultStack.conns[i].stack = &defaultStack
+	}
+	activeStack = &defaultStack
+	return activeStack
 }
 
 // Default returns the active network stack (or nil if no VirtIO NIC was detected).
 func Default() *Stack { return activeStack }
 
 // HTTPRequests returns the total number of HTTP requests served by GoOS.
-func (s *Stack) HTTPRequests() uint64 { return s.httpCount }
+func (s *Stack) HTTPRequests() uint64 {
+	s.lock.Lock()
+	n := s.httpCount
+	s.lock.Unlock()
+	return n
+}
 
-// RunDaemon continuously polls the VirtIO NIC and processes incoming Ethernet frames.
+// RunDaemon continuously polls the VirtIO NIC, dispatches incoming Ethernet frames,
+// and drives TCP retransmission & cleanup timers.
 func (s *Stack) RunDaemon() {
 	// Proactively resolve the QEMU SLIRP gateway MAC on boot.
 	s.sendARPRequest(GatewayIP)
 
-	var rxBuf [1600]byte
 	for {
 		handled := 0
-		for handled < 8 {
-			n, ok := s.Dev.TryRecvPacket(rxBuf[:])
+		for handled < 16 {
+			n, ok := s.Dev.TryRecvPacket(s.rxBuf[:])
 			if !ok {
 				break
 			}
-			s.handleEthernet(rxBuf[:n])
+			s.handleEthernet(s.rxBuf[:n])
 			handled++
 		}
+		s.tickTCP()
 		if handled == 0 {
 			sched.SleepMs(5)
 		}
 	}
+}
+
+func (s *Stack) acquireTX() {
+	for {
+		s.lock.Lock()
+		if !s.txBusy {
+			s.txBusy = true
+			s.lock.Unlock()
+			return
+		}
+		s.lock.Unlock()
+		sched.Yield()
+	}
+}
+
+func (s *Stack) releaseTX() {
+	s.lock.Lock()
+	s.txBusy = false
+	s.lock.Unlock()
+}
+
+func (s *Stack) allocPortLocked() uint16 {
+	for tries := 0; tries < 16384; tries++ {
+		p := s.nextEphemeral
+		s.nextEphemeral++
+		if s.nextEphemeral < 49152 {
+			s.nextEphemeral = 49152
+		}
+		if !s.portInUseLocked(p) {
+			return p
+		}
+	}
+	return 50000
+}
+
+func (s *Stack) portInUseLocked(port uint16) bool {
+	for i := range s.conns {
+		if s.conns[i].inUse && s.conns[i].localPort == port {
+			return true
+		}
+	}
+	for i := range s.udpSocks {
+		if s.udpSocks[i].active && s.udpSocks[i].localPort == port {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Stack) handleEthernet(frame []byte) {
@@ -124,32 +200,83 @@ func (s *Stack) handleEthernet(frame []byte) {
 }
 
 func (s *Stack) cacheARP(ip [4]byte, mac [6]byte) {
+	now := timer.UptimeMs()
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
+	oldestIdx := 0
+	oldestTime := ^uint64(0)
 	for i := range s.arpTable {
 		if s.arpTable[i].valid && s.arpTable[i].ip == ip {
 			s.arpTable[i].mac = mac
+			s.arpTable[i].lastUsed = now
 			return
 		}
-	}
-	for i := range s.arpTable {
 		if !s.arpTable[i].valid {
-			s.arpTable[i] = arpEntry{ip: ip, mac: mac, valid: true}
+			s.arpTable[i] = arpEntry{ip: ip, mac: mac, lastUsed: now, valid: true}
 			return
 		}
+		if s.arpTable[i].lastUsed < oldestTime {
+			oldestTime = s.arpTable[i].lastUsed
+			oldestIdx = i
+		}
 	}
-	s.arpTable[0] = arpEntry{ip: ip, mac: mac, valid: true}
+	s.arpTable[oldestIdx] = arpEntry{ip: ip, mac: mac, lastUsed: now, valid: true}
 }
 
 func (s *Stack) lookupARP(ip [4]byte) ([6]byte, bool) {
+	now := timer.UptimeMs()
+	s.lock.Lock()
+	defer s.lock.Unlock()
+
 	for i := range s.arpTable {
 		if s.arpTable[i].valid && s.arpTable[i].ip == ip {
+			s.arpTable[i].lastUsed = now
 			return s.arpTable[i].mac, true
 		}
 	}
 	return [6]byte{}, false
 }
 
+func (s *Stack) nextHopIP(targetIP [4]byte) [4]byte {
+	if targetIP[0] == LocalIP[0] && targetIP[1] == LocalIP[1] && targetIP[2] == LocalIP[2] {
+		return targetIP
+	}
+	return GatewayIP
+}
+
+func (s *Stack) resolveNextHop(targetIP [4]byte, timeoutMs uint64) ([6]byte, bool) {
+	nextHop := s.nextHopIP(targetIP)
+	if mac, ok := s.lookupARP(nextHop); ok {
+		return mac, true
+	}
+	if timeoutMs == 0 {
+		timeoutMs = 1000
+	}
+	deadline := timer.UptimeMs() + timeoutMs
+	var lastReq uint64
+	for {
+		now := timer.UptimeMs()
+		if lastReq == 0 || now-lastReq >= 200 {
+			s.sendARPRequest(nextHop)
+			lastReq = now
+		}
+		sched.SleepMs(10)
+		if mac, ok := s.lookupARP(nextHop); ok {
+			return mac, true
+		}
+		if timer.UptimeMs() >= deadline {
+			return [6]byte{}, false
+		}
+	}
+}
+
 func (s *Stack) sendARPRequest(targetIP [4]byte) {
-	var pkt [42]byte
+	s.acquireTX()
+	pkt := s.txFrame[:42]
+	for i := range pkt {
+		pkt[i] = 0
+	}
 	mac := s.Dev.MAC()
 	copy(pkt[0:6], bcastMAC[:])
 	copy(pkt[6:12], mac[:])
@@ -165,7 +292,8 @@ func (s *Stack) sendARPRequest(targetIP [4]byte) {
 	copy(pkt[28:32], LocalIP[:])
 	copy(pkt[38:42], targetIP[:])
 
-	s.Dev.SendPacket(pkt[:])
+	s.Dev.SendPacket(pkt)
+	s.releaseTX()
 }
 
 func (s *Stack) handleARP(payload []byte) {
@@ -183,7 +311,8 @@ func (s *Stack) handleARP(payload []byte) {
 
 	// Reply to ARP requests asking for our IP.
 	if oper == 1 && targetIP == LocalIP {
-		var reply [42]byte
+		s.acquireTX()
+		reply := s.txFrame[:42]
 		mac := s.Dev.MAC()
 		copy(reply[0:6], senderMAC[:])
 		copy(reply[6:12], mac[:])
@@ -199,7 +328,8 @@ func (s *Stack) handleARP(payload []byte) {
 		copy(reply[32:38], senderMAC[:])
 		copy(reply[38:42], senderIP[:])
 
-		s.Dev.SendPacket(reply[:])
+		s.Dev.SendPacket(reply)
+		s.releaseTX()
 	}
 }
 
@@ -220,34 +350,48 @@ func (s *Stack) handleIPv4(srcMAC [6]byte, pkt []byte) {
 	if dstIP != LocalIP {
 		return
 	}
-	s.cacheARP(srcIP, srcMAC)
+	// Cache the sender MAC only for on-subnet hosts (gateway MAC for off-subnet).
+	if srcIP[0] == LocalIP[0] && srcIP[1] == LocalIP[1] && srcIP[2] == LocalIP[2] {
+		s.cacheARP(srcIP, srcMAC)
+	} else {
+		s.cacheARP(GatewayIP, srcMAC)
+	}
 
 	payload := pkt[ihl:totalLen]
 	switch proto {
 	case ipProtoICMP:
 		s.handleICMP(srcMAC, srcIP, payload)
+	case ipProtoUDP:
+		s.handleUDP(srcMAC, srcIP, payload)
 	case ipProtoTCP:
 		s.handleTCP(srcMAC, srcIP, payload)
 	}
 }
 
-func (s *Stack) sendIPv4(dstMAC [6]byte, dstIP [4]byte, proto byte, payload []byte) {
-	totalLen := 20 + len(payload)
-	if 14+totalLen > 1514 {
-		return
+// transmitIPv4LockedTX fills Ethernet + IPv4 headers in s.txFrame for an L4 payload
+// already written into s.txFrame[34 : 34+payloadLen], then transmits the frame.
+// Caller MUST hold txBusy via acquireTX() and NOT hold s.lock.
+func (s *Stack) transmitIPv4LockedTX(dstMAC [6]byte, dstIP [4]byte, proto byte, payloadLen int) bool {
+	totalLen := 20 + payloadLen
+	if 14+totalLen > maxEthFrame {
+		return false
 	}
-	var frame [1514]byte
-	mac := s.Dev.MAC()
-	copy(frame[0:6], dstMAC[:])
-	copy(frame[6:12], mac[:])
-	putBE16(frame[12:14], etherIPv4)
 
-	ip := frame[14 : 14+20]
+	s.lock.Lock()
+	s.ipID++
+	id := s.ipID
+	s.lock.Unlock()
+
+	mac := s.Dev.MAC()
+	copy(s.txFrame[0:6], dstMAC[:])
+	copy(s.txFrame[6:12], mac[:])
+	putBE16(s.txFrame[12:14], etherIPv4)
+
+	ip := s.txFrame[14:34]
 	ip[0] = 0x45 // IPv4, 20-byte header
 	ip[1] = 0
 	putBE16(ip[2:4], uint16(totalLen))
-	s.ipID++
-	putBE16(ip[4:6], s.ipID)
+	putBE16(ip[4:6], id)
 	putBE16(ip[6:8], 0x4000) // Don't Fragment
 	ip[8] = 64               // TTL
 	ip[9] = proto
@@ -257,8 +401,7 @@ func (s *Stack) sendIPv4(dstMAC [6]byte, dstIP [4]byte, proto byte, payload []by
 	copy(ip[16:20], dstIP[:])
 	putBE16(ip[10:12], checksum(ip))
 
-	copy(frame[34:34+len(payload)], payload)
-	s.Dev.SendPacket(frame[:14+totalLen])
+	return s.Dev.SendPacket(s.txFrame[:14+totalLen])
 }
 
 func (s *Stack) handleICMP(srcMAC [6]byte, srcIP [4]byte, icmp []byte) {
@@ -266,208 +409,117 @@ func (s *Stack) handleICMP(srcMAC [6]byte, srcIP [4]byte, icmp []byte) {
 		return
 	}
 	typ := icmp[0]
-	if typ == 8 { // Echo Request -> Echo Reply
-		reply := make([]byte, len(icmp))
+	if typ == 8 { // Echo Request -> Echo Reply (zero-alloc via s.txFrame)
+		if 34+len(icmp) > maxEthFrame {
+			return
+		}
+		s.acquireTX()
+		reply := s.txFrame[34 : 34+len(icmp)]
 		copy(reply, icmp)
 		reply[0] = 0 // Echo Reply
 		reply[2] = 0
 		reply[3] = 0
 		putBE16(reply[2:4], checksum(reply))
-		s.sendIPv4(srcMAC, srcIP, ipProtoICMP, reply)
-	} else if typ == 0 && s.pingWaiting { // Echo Reply
+		s.transmitIPv4LockedTX(srcMAC, srcIP, ipProtoICMP, len(icmp))
+		s.releaseTX()
+	} else if typ == 0 { // Echo Reply
 		seq := getBE16(icmp[6:8])
-		if seq == s.pingSeq {
+		s.lock.Lock()
+		if s.pingWaiting && seq == s.pingSeq {
 			s.pingRTTMs = timer.UptimeMs() - s.pingSentMs
 			s.pingGot = true
 			s.pingWaiting = false
 		}
+		s.lock.Unlock()
 	}
 }
 
 // Ping sends an ICMP Echo Request to targetIP and waits up to 1500 ms for a reply.
 func (s *Stack) Ping(targetIP [4]byte, seq uint16) (uint64, bool) {
-	nextHop := targetIP
-	if targetIP[0] != LocalIP[0] || targetIP[1] != LocalIP[1] || targetIP[2] != LocalIP[2] {
-		nextHop = GatewayIP
-	}
-
-	dstMAC, ok := s.lookupARP(nextHop)
+	dstMAC, ok := s.resolveNextHop(targetIP, 1000)
 	if !ok {
-		s.sendARPRequest(nextHop)
-		for i := 0; i < 40; i++ {
-			sched.SleepMs(10)
-			if dstMAC, ok = s.lookupARP(nextHop); ok {
-				break
-			}
-		}
-		if !ok {
-			return 0, false
-		}
+		return 0, false
 	}
 
-	var icmp [64]byte
+	// Serialize concurrent Ping() callers.
+	for {
+		s.lock.Lock()
+		if !s.pingBusy {
+			s.pingBusy = true
+			s.pingSeq = seq
+			s.pingGot = false
+			s.pingWaiting = true
+			s.pingSentMs = timer.UptimeMs()
+			s.lock.Unlock()
+			break
+		}
+		s.lock.Unlock()
+		sched.SleepMs(5)
+	}
+
+	s.acquireTX()
+	icmp := s.txFrame[34 : 34+64]
+	for i := range icmp {
+		icmp[i] = 0
+	}
 	icmp[0] = 8 // Echo Request
 	icmp[1] = 0
 	putBE16(icmp[4:6], 0x474F) // ID = "GO"
 	putBE16(icmp[6:8], seq)
 	copy(icmp[8:], "GoOS-ICMP-Ping-Payload")
-	putBE16(icmp[2:4], checksum(icmp[:]))
-
-	s.pingSeq = seq
-	s.pingGot = false
-	s.pingWaiting = true
-	s.pingSentMs = timer.UptimeMs()
-
-	s.sendIPv4(dstMAC, targetIP, ipProtoICMP, icmp[:])
+	putBE16(icmp[2:4], checksum(icmp))
+	s.transmitIPv4LockedTX(dstMAC, targetIP, ipProtoICMP, 64)
+	s.releaseTX()
 
 	deadline := timer.UptimeMs() + 1500
-	for !s.pingGot && timer.UptimeMs() < deadline {
+	for {
+		s.lock.Lock()
+		got := s.pingGot
+		rtt := s.pingRTTMs
+		if got || timer.UptimeMs() >= deadline {
+			s.pingWaiting = false
+			s.pingBusy = false
+			s.lock.Unlock()
+			return rtt, got
+		}
+		s.lock.Unlock()
 		sched.SleepMs(5)
 	}
-	s.pingWaiting = false
-	return s.pingRTTMs, s.pingGot
 }
 
-// --- Bare-Metal TCP + HTTP/1.0 Server (Port 80) ---
-
-func (s *Stack) findOrAllocConn(remoteIP [4]byte, remotePort, localPort uint16) *tcpConn {
-	for i := range s.conns {
-		c := &s.conns[i]
-		if c.active && c.remoteIP == remoteIP && c.remotePort == remotePort && c.localPort == localPort {
-			return c
+// ParseIPv4 parses a dotted-quad IPv4 literal ("a.b.c.d").
+func ParseIPv4(str string) ([4]byte, bool) {
+	var out [4]byte
+	part := 0
+	val := 0
+	digits := 0
+	for i := 0; i <= len(str); i++ {
+		if i == len(str) || str[i] == '.' {
+			if digits == 0 || val > 255 || part >= 4 {
+				return out, false
+			}
+			out[part] = byte(val)
+			part++
+			val = 0
+			digits = 0
+			continue
+		}
+		if str[i] < '0' || str[i] > '9' {
+			return out, false
+		}
+		val = val*10 + int(str[i]-'0')
+		digits++
+		if digits > 3 {
+			return out, false
 		}
 	}
-	for i := range s.conns {
-		if !s.conns[i].active {
-			return &s.conns[i]
-		}
-	}
-	s.conns[0] = tcpConn{}
-	return &s.conns[0]
+	return out, part == 4
 }
 
-func (s *Stack) sendTCP(dstMAC [6]byte, dstIP [4]byte, srcPort, dstPort uint16, seq, ack uint32, flags byte, data []byte) {
-	segLen := 20 + len(data)
-	seg := make([]byte, segLen)
-	putBE16(seg[0:2], srcPort)
-	putBE16(seg[2:4], dstPort)
-	putBE32(seg[4:8], seq)
-	putBE32(seg[8:12], ack)
-	seg[12] = 5 << 4 // 20-byte header
-	seg[13] = flags
-	putBE16(seg[14:16], 8192) // Window size
-	copy(seg[20:], data)
-
-	csum := tcpChecksum(LocalIP, dstIP, seg)
-	putBE16(seg[16:18], csum)
-	s.sendIPv4(dstMAC, dstIP, ipProtoTCP, seg)
-}
-
-func (s *Stack) handleTCP(srcMAC [6]byte, srcIP [4]byte, tcp []byte) {
-	if len(tcp) < 20 {
-		return
-	}
-	srcPort := getBE16(tcp[0:2])
-	dstPort := getBE16(tcp[2:4])
-	seq := getBE32(tcp[4:8])
-	dataOff := int(tcp[12]>>4) * 4
-	flags := tcp[13]
-	if dataOff < 20 || dataOff > len(tcp) {
-		return
-	}
-	if dstPort != httpPort {
-		return
-	}
-	payload := tcp[dataOff:]
-
-	conn := s.findOrAllocConn(srcIP, srcPort, dstPort)
-
-	if flags&tcpFlagRST != 0 {
-		conn.active = false
-		return
-	}
-
-	if flags&tcpFlagSYN != 0 {
-		*conn = tcpConn{
-			active:     true,
-			remoteIP:   srcIP,
-			remoteMAC:  srcMAC,
-			remotePort: srcPort,
-			localPort:  dstPort,
-			seq:        uint32(0x10000000 + timer.Ticks()*131),
-			ack:        seq + 1,
-		}
-		s.sendTCP(srcMAC, srcIP, dstPort, srcPort, conn.seq, conn.ack, tcpFlagSYN|tcpFlagACK, nil)
-		conn.seq++
-		return
-	}
-
-	if !conn.active {
-		return
-	}
-
-	if len(payload) > 0 && !conn.responded {
-		conn.ack = seq + uint32(len(payload))
-		resp := s.buildHTTPResponse(payload)
-		s.httpCount++
-		conn.responded = true
-		s.sendTCP(srcMAC, srcIP, dstPort, srcPort, conn.seq, conn.ack, tcpFlagPSH|tcpFlagACK|tcpFlagFIN, resp)
-		conn.seq += uint32(len(resp)) + 1
-		return
-	}
-
-	if flags&tcpFlagFIN != 0 {
-		conn.ack = seq + 1
-		s.sendTCP(srcMAC, srcIP, dstPort, srcPort, conn.seq, conn.ack, tcpFlagACK, nil)
-		conn.active = false
-	}
-}
-
-func (s *Stack) buildHTTPResponse(req []byte) []byte {
-	// Parse "GET <path> HTTP/..."
-	path := "/"
-	if len(req) > 5 && string(req[0:4]) == "GET " {
-		end := 4
-		for end < len(req) && req[end] != ' ' && req[end] != '\r' && req[end] != '\n' {
-			end++
-		}
-		path = string(req[4:end])
-	}
-
-	contentType := "text/plain"
-	var body string
-
-	switch path {
-	case "/api/status":
-		contentType = "application/json"
-		pm := mm.Stats()
-		body = `{"os":"GoOS","version":"` + s.Version + `","arch":"aarch64","mmu":true,` +
-			`"uptime_ms":` + u64Str(timer.UptimeMs()) + `,` +
-			`"pmm_used_kib":` + u64Str(pm.UsedPages*4) + `,` +
-			`"pmm_total_kib":` + u64Str(pm.TotalPages*4) + `,` +
-			`"tasks":` + u64Str(uint64(len(sched.Tasks()))) + `}` + "\n"
-	case "/", "/index.html":
-		contentType = "text/html"
-		pm := mm.Stats()
-		body = "<!doctype html><html><body style=\"font-family:monospace;background:#111528;color:#cdd6f4;padding:24px\">" +
-			"<h1 style=\"color:#74c7ec\">GoOS " + s.Version + " (AArch64 Bare-Metal)</h1>" +
-			"<p>Served directly from GoOS's pure-Go TCP/IP stack over VirtIO-Net.</p>" +
-			"<p>Uptime: " + u64Str(timer.UptimeMs()) + " ms | RAM: " + u64Str(pm.UsedPages*4/1024) + "/" + u64Str(pm.TotalPages*4/1024) + " MiB | Tasks: " + u64Str(uint64(len(sched.Tasks()))) + "</p>" +
-			"<p>Endpoints: <a style=\"color:#94e2d5\" href=\"/api/status\">/api/status</a> | " +
-			"<a style=\"color:#94e2d5\" href=\"/proc/version\">/proc/version</a> | " +
-			"<a style=\"color:#94e2d5\" href=\"/proc/meminfo\">/proc/meminfo</a> | " +
-			"<a style=\"color:#94e2d5\" href=\"/proc/tasks\">/proc/tasks</a></p></body></html>\n"
-	default:
-		if data, err := vfs.ReadFile(path); err == nil {
-			body = string(data)
-		} else {
-			hdr := "HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n404 Not Found: " + path + "\n"
-			return []byte(hdr)
-		}
-	}
-
-	hdr := "HTTP/1.0 200 OK\r\nContent-Type: " + contentType + "\r\nContent-Length: " + u64Str(uint64(len(body))) + "\r\nConnection: close\r\n\r\n"
-	return []byte(hdr + body)
+// FormatIPv4 formats an IPv4 address as a dotted-quad string.
+func FormatIPv4(ip [4]byte) string {
+	return u64Str(uint64(ip[0])) + "." + u64Str(uint64(ip[1])) + "." +
+		u64Str(uint64(ip[2])) + "." + u64Str(uint64(ip[3]))
 }
 
 func checksum(data []byte) uint16 {
@@ -484,13 +536,13 @@ func checksum(data []byte) uint16 {
 	return ^uint16(sum)
 }
 
-func tcpChecksum(srcIP, dstIP [4]byte, seg []byte) uint16 {
+func pseudoChecksum(srcIP, dstIP [4]byte, proto byte, seg []byte) uint16 {
 	var sum uint32
 	sum += uint32(srcIP[0])<<8 | uint32(srcIP[1])
 	sum += uint32(srcIP[2])<<8 | uint32(srcIP[3])
 	sum += uint32(dstIP[0])<<8 | uint32(dstIP[1])
 	sum += uint32(dstIP[2])<<8 | uint32(dstIP[3])
-	sum += uint32(ipProtoTCP)
+	sum += uint32(proto)
 	sum += uint32(len(seg))
 	for i := 0; i+1 < len(seg); i += 2 {
 		sum += uint32(seg[i])<<8 | uint32(seg[i+1])
