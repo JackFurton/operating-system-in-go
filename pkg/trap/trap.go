@@ -133,10 +133,14 @@ func goosHandleIRQ(frame *TrapFrame) {
 		r := (*volatile.Register64)(unsafe.Pointer(&coreIRQCount[cid]))
 		r.Set(r.Get() + 1)
 	}
+	var fn func()
 	if int(irqID) < maxIRQHandlers {
-		if fn := irqHandlers[irqID]; fn != nil {
-			fn()
-		}
+		hwSpinLock(&trapLock)
+		fn = irqHandlers[irqID]
+		hwSpinUnlock(&trapLock)
+	}
+	if fn != nil {
+		fn()
 	}
 
 	// Signal End-Of-Interrupt BEFORE any potential context switch in postIRQHook!

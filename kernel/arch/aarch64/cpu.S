@@ -206,12 +206,12 @@ cleanDCacheRange:
 2:
     ret
 
-/* void flushICache(void) -> Synchronize instruction cache after loading executable code */
+/* void flushICache(void) -> Synchronize instruction cache across all cores after loading executable code */
 .global flushICache
 .type flushICache, %function
 flushICache:
     dsb     ish
-    ic      iallu
+    ic      ialluis
     dsb     ish
     isb
     ret

@@ -241,6 +241,7 @@ func (t *Transport) AckInterrupt() uint32 {
 	st := t.ReadReg32(RegInterruptStatus)
 	if st != 0 {
 		t.WriteReg32(RegInterruptACK, st)
+		psci.DSB()
 	}
 	mm.RawSpinUnlock(&t.ackLock)
 	psci.RestoreIRQs(state)

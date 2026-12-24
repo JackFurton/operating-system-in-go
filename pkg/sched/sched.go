@@ -334,7 +334,7 @@ func Spawn(name string, fn func()) uint32 {
 	var wakeMask uint8
 	if slot >= 0 {
 		id = tasks[slot].id
-		wakeMask = pickIdleCPUMaskLocked(currentCPU(), 1)
+		wakeMask = pickIdleCPUMaskLocked(currentCPU(), 1, 0)
 	}
 	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
@@ -364,7 +364,7 @@ func SpawnOnCPU(name string, fn func(), cpuID int) uint32 {
 				wakeMask = 1 << uint(pin)
 			}
 		} else {
-			wakeMask = pickIdleCPUMaskLocked(caller, 1)
+			wakeMask = pickIdleCPUMaskLocked(caller, 1, 0)
 		}
 	}
 	mm.RawSpinUnlock(&schedLock)
@@ -385,7 +385,7 @@ func SpawnArg(name string, fn func(uintptr), arg uintptr) uint32 {
 	var wakeMask uint8
 	if slot >= 0 {
 		id = tasks[slot].id
-		wakeMask = pickIdleCPUMaskLocked(currentCPU(), 1)
+		wakeMask = pickIdleCPUMaskLocked(currentCPU(), 1, 0)
 	}
 	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
@@ -405,7 +405,7 @@ func SpawnArgWithTTBR0(name string, fn func(uintptr), arg uintptr, ttbr0 uint64)
 	var wakeMask uint8
 	if slot >= 0 {
 		id = tasks[slot].id
-		wakeMask = pickIdleCPUMaskLocked(currentCPU(), 1)
+		wakeMask = pickIdleCPUMaskLocked(currentCPU(), 1, 0)
 	}
 	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
@@ -480,7 +480,7 @@ func hasRunnableForCPULocked(cpu int) bool {
 	return false
 }
 
-func pickIdleCPUMaskLocked(callerCPU int, count int) uint8 {
+func pickIdleCPUMaskLocked(callerCPU int, count int, excludeMask uint8) uint8 {
 	if count <= 0 {
 		return 0
 	}
@@ -488,7 +488,7 @@ func pickIdleCPUMaskLocked(callerCPU int, count int) uint8 {
 	picked := 0
 	for i := 0; i < MaxCPUs && picked < count; i++ {
 		c := (kickCursor + i) % MaxCPUs
-		if c == callerCPU {
+		if c == callerCPU || (excludeMask&(1<<uint(c))) != 0 {
 			continue
 		}
 		if perCPU[c].online != 0 && perCPU[c].inIdle != 0 {
@@ -498,6 +498,38 @@ func pickIdleCPUMaskLocked(callerCPU int, count int) uint8 {
 		}
 	}
 	return mask
+}
+
+func recordWokenTargetLocked(callerCPU int, pinCPU int8, wakeMask *uint8, unpinnedCount *int) {
+	if pinCPU >= 0 && int(pinCPU) < MaxCPUs {
+		p := int(pinCPU)
+		if p == callerCPU {
+			cur := perCPU[callerCPU].currentIdx
+			if cur >= 0 && tasks[cur].isIdle {
+				(*volatile.Register32)(unsafe.Pointer(&perCPU[callerCPU].needResched)).Set(1)
+			}
+		} else if perCPU[p].online != 0 && perCPU[p].inIdle != 0 {
+			*wakeMask |= 1 << uint(p)
+		}
+		return
+	}
+	*unpinnedCount++
+}
+
+func finalizeWakeMaskLocked(callerCPU int, wakeMask uint8, unpinnedCount int) uint8 {
+	if unpinnedCount <= 0 {
+		return wakeMask
+	}
+	rem := unpinnedCount
+	cur := perCPU[callerCPU].currentIdx
+	if cur >= 0 && tasks[cur].isIdle {
+		(*volatile.Register32)(unsafe.Pointer(&perCPU[callerCPU].needResched)).Set(1)
+		rem--
+	}
+	if rem > 0 {
+		wakeMask |= pickIdleCPUMaskLocked(callerCPU, rem, wakeMask)
+	}
+	return wakeMask
 }
 
 // finishSwitchLocked clears the previous task's onCPU ownership on the current
@@ -593,6 +625,16 @@ func SleepMs(ms uint64) {
 	mm.RawSpinLock(&schedLock)
 	cpu := currentCPU()
 	cur := perCPU[cpu].currentIdx
+	if tasks[cur].state == StateDead {
+		scheduleLocked(cpu)
+		psci.RestoreIRQs(state)
+		return
+	}
+	if (*volatile.Register32)(unsafe.Pointer(&tasks[cur].killed)).Get() != 0 {
+		mm.RawSpinUnlock(&schedLock)
+		psci.RestoreIRQs(state)
+		return
+	}
 	tasks[cur].wakeTick = timer.Ticks() + ticks
 	tasks[cur].state = StateSleeping
 	scheduleLocked(cpu)
@@ -609,6 +651,16 @@ func BlockCurrent(key uintptr) {
 	mm.RawSpinLock(&schedLock)
 	cpu := currentCPU()
 	cur := perCPU[cpu].currentIdx
+	if tasks[cur].state == StateDead {
+		scheduleLocked(cpu)
+		psci.RestoreIRQs(state)
+		return
+	}
+	if (*volatile.Register32)(unsafe.Pointer(&tasks[cur].killed)).Get() != 0 {
+		mm.RawSpinUnlock(&schedLock)
+		psci.RestoreIRQs(state)
+		return
+	}
 	tasks[cur].waitChan = key
 	tasks[cur].state = StateBlocked
 	scheduleLocked(cpu)
@@ -628,6 +680,20 @@ func BlockUnlock(key uintptr, lockWord *uint32) {
 	mm.RawSpinLock(&schedLock)
 	cpu := currentCPU()
 	cur := perCPU[cpu].currentIdx
+	if tasks[cur].state == StateDead {
+		if lockWord != nil {
+			mm.RawSpinUnlock(lockWord)
+		}
+		scheduleLocked(cpu)
+		return
+	}
+	if (*volatile.Register32)(unsafe.Pointer(&tasks[cur].killed)).Get() != 0 {
+		if lockWord != nil {
+			mm.RawSpinUnlock(lockWord)
+		}
+		mm.RawSpinUnlock(&schedLock)
+		return
+	}
 	tasks[cur].waitChan = key
 	tasks[cur].state = StateBlocked
 	if lockWord != nil {
@@ -637,7 +703,7 @@ func BlockUnlock(key uintptr, lockWord *uint32) {
 }
 
 // WakeOne transitions a single task blocked on key back to StateReady and kicks
-// an idle core via SGI 0 if available.
+// the pinned or an idle core via SGI 0 if available.
 func WakeOne(key uintptr) bool {
 	if !initialized || key == 0 {
 		return false
@@ -646,22 +712,19 @@ func WakeOne(key uintptr) bool {
 	mm.RawSpinLock(&schedLock)
 	cpu := currentCPU()
 	woken := false
+	var wakeMask uint8
+	unpinned := 0
 	for i := 0; i < MaxTasks; i++ {
 		if tasks[i].state == StateBlocked && tasks[i].waitChan == key {
 			tasks[i].waitChan = 0
 			tasks[i].state = StateReady
+			recordWokenTargetLocked(cpu, tasks[i].pinCPU, &wakeMask, &unpinned)
 			woken = true
 			break
 		}
 	}
-	var wakeMask uint8
 	if woken {
-		cur := perCPU[cpu].currentIdx
-		if cur >= 0 && tasks[cur].isIdle {
-			(*volatile.Register32)(unsafe.Pointer(&perCPU[cpu].needResched)).Set(1)
-		} else {
-			wakeMask = pickIdleCPUMaskLocked(cpu, 1)
-		}
+		wakeMask = finalizeWakeMaskLocked(cpu, wakeMask, unpinned)
 	}
 	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
@@ -672,7 +735,7 @@ func WakeOne(key uintptr) bool {
 }
 
 // WakeAll transitions every task blocked on key back to StateReady and kicks
-// idle cores via SGI 0.
+// pinned and idle cores via SGI 0.
 func WakeAll(key uintptr) int {
 	if !initialized || key == 0 {
 		return 0
@@ -681,24 +744,18 @@ func WakeAll(key uintptr) int {
 	mm.RawSpinLock(&schedLock)
 	cpu := currentCPU()
 	woken := 0
+	var wakeMask uint8
+	unpinned := 0
 	for i := 0; i < MaxTasks; i++ {
 		if tasks[i].state == StateBlocked && tasks[i].waitChan == key {
 			tasks[i].waitChan = 0
 			tasks[i].state = StateReady
+			recordWokenTargetLocked(cpu, tasks[i].pinCPU, &wakeMask, &unpinned)
 			woken++
 		}
 	}
-	var wakeMask uint8
 	if woken > 0 {
-		rem := woken
-		cur := perCPU[cpu].currentIdx
-		if cur >= 0 && tasks[cur].isIdle {
-			(*volatile.Register32)(unsafe.Pointer(&perCPU[cpu].needResched)).Set(1)
-			rem--
-		}
-		if rem > 0 {
-			wakeMask = pickIdleCPUMaskLocked(cpu, rem)
-		}
+		wakeMask = finalizeWakeMaskLocked(cpu, wakeMask, unpinned)
 	}
 	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
@@ -763,7 +820,9 @@ func Kill(tid uint32) bool {
 			if tasks[i].state == StateSleeping || tasks[i].state == StateBlocked {
 				tasks[i].waitChan = 0
 				tasks[i].state = StateReady
-				kickMask |= pickIdleCPUMaskLocked(cpu, 1)
+				unpinned := 0
+				recordWokenTargetLocked(cpu, tasks[i].pinCPU, &kickMask, &unpinned)
+				kickMask = finalizeWakeMaskLocked(cpu, kickMask, unpinned)
 			}
 			mm.RawSpinUnlock(&schedLock)
 			psci.RestoreIRQs(state)
@@ -885,27 +944,18 @@ func onTimerTick() {
 	tasks[curIdx].ticksRun++
 
 	// Core 0 advances the wall-clock tick counter, so Core 0 wakes expired sleepers
-	// and sends reschedule SGIs to idle peer cores when multiple tasks wake up.
+	// and routes reschedule SGIs to pinned targets and idle peer cores.
 	var wakeMask uint8
 	if cpu == 0 {
 		now := timer.Ticks()
-		wokeCount := 0
+		unpinned := 0
 		for i := 0; i < MaxTasks; i++ {
 			if tasks[i].state == StateSleeping && now >= tasks[i].wakeTick {
 				tasks[i].state = StateReady
-				wokeCount++
+				recordWokenTargetLocked(cpu, tasks[i].pinCPU, &wakeMask, &unpinned)
 			}
 		}
-		if wokeCount > 0 {
-			rem := wokeCount
-			if tasks[curIdx].isIdle {
-				(*volatile.Register32)(unsafe.Pointer(&perCPU[cpu].needResched)).Set(1)
-				rem--
-			}
-			if rem > 0 {
-				wakeMask = pickIdleCPUMaskLocked(cpu, rem)
-			}
-		}
+		wakeMask = finalizeWakeMaskLocked(cpu, wakeMask, unpinned)
 	}
 
 	if tasks[curIdx].isIdle {
