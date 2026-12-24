@@ -10,6 +10,7 @@ const (
 	ScrollbackRows = 256
 
 	defaultFG uint32 = 0xCDD6F4
+	reverseFG uint32 = 0x94E2D5
 	keyBufLen        = 128
 )
 
@@ -27,12 +28,23 @@ var (
 	histLines  int // number of scrolled-off history lines available above baseLine
 	viewOffset int // 0 = live bottom; >0 = scrolled up viewOffset lines into history
 
+	// Static alternate screen buffer for full-screen ANSI TUI apps (CSI ?1049h/l).
+	altGrid            [Rows][Cols]Cell
+	inAltScreen        bool
+	cursorVisible      bool = true
+	curReverse         bool
+	savedRow           int
+	savedCol           int
+	savedFG            uint32 = defaultFG
+	savedReverse       bool
+	savedCursorVisible bool = true
+
 	curRow int
 	curCol int
 	curFG  uint32 = defaultFG
 	inEsc  bool
 	inCSI  bool
-	csiBuf [24]byte
+	csiBuf [32]byte
 	csiLen int
 
 	keyBuf  [keyBufLen]byte
@@ -48,9 +60,41 @@ func rowIdx(screenRow int) int {
 	return (baseLine + screenRow) % ScrollbackRows
 }
 
+func screenRowPtr(screenRow int) *[Cols]Cell {
+	if inAltScreen {
+		return &altGrid[screenRow]
+	}
+	return &ring[rowIdx(screenRow)]
+}
+
+func effectiveFG() uint32 {
+	if !curReverse {
+		return curFG
+	}
+	if curFG == defaultFG || curFG == 0xCDD6F4 {
+		return reverseFG
+	}
+	return curFG
+}
+
 func clearRowLocked(ringRow int) {
 	for c := 0; c < Cols; c++ {
 		ring[ringRow][c] = Cell{Ch: ' ', FG: defaultFG}
+	}
+}
+
+func clearActiveRowLocked(screenRow int) {
+	row := screenRowPtr(screenRow)
+	for c := 0; c < Cols; c++ {
+		row[c] = Cell{Ch: ' ', FG: defaultFG}
+	}
+}
+
+func clearAltScreenLocked() {
+	for r := 0; r < Rows; r++ {
+		for c := 0; c < Cols; c++ {
+			altGrid[r][c] = Cell{Ch: ' ', FG: defaultFG}
+		}
 	}
 }
 
@@ -58,23 +102,84 @@ func clearAllLocked() {
 	for r := 0; r < ScrollbackRows; r++ {
 		clearRowLocked(r)
 	}
+	clearAltScreenLocked()
 	baseLine = 0
 	histLines = 0
 	viewOffset = 0
+	inAltScreen = false
+	cursorVisible = true
+	curReverse = false
+	curFG = defaultFG
 	curRow = 0
 	curCol = 0
 }
 
 func clearScreenLocked() {
 	for r := 0; r < Rows; r++ {
-		clearRowLocked(rowIdx(r))
+		clearActiveRowLocked(r)
 	}
+	curRow = 0
+	curCol = 0
+	if !inAltScreen {
+		viewOffset = 0
+	}
+}
+
+func enterAltScreenLocked(saveCursor bool) {
+	if inAltScreen {
+		clearAltScreenLocked()
+		curRow = 0
+		curCol = 0
+		return
+	}
+	if saveCursor {
+		savedRow = curRow
+		savedCol = curCol
+		savedFG = curFG
+		savedReverse = curReverse
+		savedCursorVisible = cursorVisible
+	}
+	inAltScreen = true
+	clearAltScreenLocked()
 	curRow = 0
 	curCol = 0
 	viewOffset = 0
 }
 
+func leaveAltScreenLocked(restoreCursor bool) {
+	if !inAltScreen {
+		return
+	}
+	inAltScreen = false
+	if restoreCursor {
+		curRow = savedRow
+		curCol = savedCol
+		curFG = savedFG
+		curReverse = savedReverse
+		cursorVisible = savedCursorVisible
+		if curRow < 0 {
+			curRow = 0
+		} else if curRow >= Rows {
+			curRow = Rows - 1
+		}
+		if curCol < 0 {
+			curCol = 0
+		} else if curCol >= Cols {
+			curCol = Cols - 1
+		}
+	}
+	viewOffset = 0
+}
+
 func scrollUpLocked() {
+	if inAltScreen {
+		for r := 0; r < Rows-1; r++ {
+			altGrid[r] = altGrid[r+1]
+		}
+		clearActiveRowLocked(Rows - 1)
+		curRow = Rows - 1
+		return
+	}
 	baseLine = (baseLine + 1) % ScrollbackRows
 	clearRowLocked(rowIdx(Rows - 1))
 	maxHist := ScrollbackRows - Rows
@@ -87,19 +192,24 @@ func scrollUpLocked() {
 	curRow = Rows - 1
 }
 
-// parseCSIParams parses up to 4 semicolon-separated decimal CSI parameters
+// parseCSIParams parses up to 8 semicolon-separated decimal CSI parameters
 // without heap allocations. Empty/missing parameters yield -1.
-func parseCSIParams() (params [4]int, count int) {
+func parseCSIParams() (params [8]int, count int, privateMode bool) {
 	for i := range params {
 		params[i] = -1
 	}
-	if csiLen == 0 {
-		return params, 0
+	start := 0
+	if csiLen > 0 && csiBuf[0] == '?' {
+		privateMode = true
+		start = 1
+	}
+	if start >= csiLen {
+		return params, 0, privateMode
 	}
 	idx := 0
 	val := 0
 	hasDigit := false
-	for i := 0; i <= csiLen && idx < len(params); i++ {
+	for i := start; i <= csiLen && idx < len(params); i++ {
 		if i == csiLen || csiBuf[i] == ';' {
 			if hasDigit {
 				params[idx] = val
@@ -117,12 +227,15 @@ func parseCSIParams() (params [4]int, count int) {
 			hasDigit = true
 		}
 	}
-	return params, idx
+	return params, idx, privateMode
 }
 
 func applySGRCodeLocked(code int) {
 	switch code {
-	case -1, 0, 39:
+	case -1, 0:
+		curFG = defaultFG
+		curReverse = false
+	case 39:
 		curFG = defaultFG
 	case 1:
 		// Bold: brighten default text slightly; keep explicit ANSI colors intact.
@@ -131,6 +244,10 @@ func applySGRCodeLocked(code int) {
 		}
 	case 2:
 		curFG = 0xA6ADC8
+	case 7:
+		curReverse = true
+	case 27:
+		curReverse = false
 	case 30:
 		curFG = 0x45475A
 	case 31:
@@ -167,8 +284,36 @@ func applySGRCodeLocked(code int) {
 }
 
 func applyCSILocked(final byte) {
-	params, count := parseCSIParams()
+	params, count, privateMode := parseCSIParams()
 	p0 := params[0]
+
+	if privateMode {
+		switch final {
+		case 'h': // DECSET
+			for i := 0; i < count; i++ {
+				switch params[i] {
+				case 25:
+					cursorVisible = true
+				case 47, 1047:
+					enterAltScreenLocked(false)
+				case 1049:
+					enterAltScreenLocked(true)
+				}
+			}
+		case 'l': // DECRST
+			for i := 0; i < count; i++ {
+				switch params[i] {
+				case 25:
+					cursorVisible = false
+				case 47, 1047:
+					leaveAltScreenLocked(false)
+				case 1049:
+					leaveAltScreenLocked(true)
+				}
+			}
+		}
+		return
+	}
 
 	switch final {
 	case 'J': // Erase in Display
@@ -177,37 +322,37 @@ func applyCSILocked(final byte) {
 			clearScreenLocked()
 		case 0, -1:
 			// Erase from cursor to end of screen.
-			rr := rowIdx(curRow)
+			row := screenRowPtr(curRow)
 			for c := curCol; c < Cols; c++ {
-				ring[rr][c] = Cell{Ch: ' ', FG: defaultFG}
+				row[c] = Cell{Ch: ' ', FG: defaultFG}
 			}
 			for r := curRow + 1; r < Rows; r++ {
-				clearRowLocked(rowIdx(r))
+				clearActiveRowLocked(r)
 			}
 		case 1:
 			// Erase from start of screen to cursor.
 			for r := 0; r < curRow; r++ {
-				clearRowLocked(rowIdx(r))
+				clearActiveRowLocked(r)
 			}
-			rr := rowIdx(curRow)
+			row := screenRowPtr(curRow)
 			for c := 0; c <= curCol && c < Cols; c++ {
-				ring[rr][c] = Cell{Ch: ' ', FG: defaultFG}
+				row[c] = Cell{Ch: ' ', FG: defaultFG}
 			}
 		}
 
 	case 'K': // Erase in Line
-		rr := rowIdx(curRow)
+		row := screenRowPtr(curRow)
 		switch p0 {
 		case 0, -1: // Cursor to end of line
 			for c := curCol; c < Cols; c++ {
-				ring[rr][c] = Cell{Ch: ' ', FG: defaultFG}
+				row[c] = Cell{Ch: ' ', FG: defaultFG}
 			}
 		case 1: // Start of line to cursor
 			for c := 0; c <= curCol && c < Cols; c++ {
-				ring[rr][c] = Cell{Ch: ' ', FG: defaultFG}
+				row[c] = Cell{Ch: ' ', FG: defaultFG}
 			}
 		case 2: // Entire line
-			clearRowLocked(rr)
+			clearActiveRowLocked(curRow)
 		}
 
 	case 'H', 'f': // Cursor Position (1-based row;col)
@@ -282,6 +427,24 @@ func applyCSILocked(final byte) {
 			curCol = Cols - 1
 		}
 
+	case 's': // Save Cursor Position
+		savedRow = curRow
+		savedCol = curCol
+
+	case 'u': // Restore Cursor Position
+		curRow = savedRow
+		curCol = savedCol
+		if curRow < 0 {
+			curRow = 0
+		} else if curRow >= Rows {
+			curRow = Rows - 1
+		}
+		if curCol < 0 {
+			curCol = 0
+		} else if curCol >= Cols {
+			curCol = Cols - 1
+		}
+
 	case 'm': // Select Graphic Rendition (supports compound e.g. \x1b[1;32m)
 		if count == 0 {
 			applySGRCodeLocked(0)
@@ -305,20 +468,31 @@ func WriteChar(c byte) {
 				csiLen = 0
 				return
 			}
+			if c == '7' {
+				savedRow = curRow
+				savedCol = curCol
+				savedFG = curFG
+				savedReverse = curReverse
+			} else if c == '8' {
+				curRow = savedRow
+				curCol = savedCol
+				curFG = savedFG
+				curReverse = savedReverse
+			}
 			inEsc = false
-		} else {
-			if c >= 0x40 && c <= 0x7E {
-				applyCSILocked(c)
-				inCSI = false
-				inEsc = false
-				return
-			}
-			if csiLen < len(csiBuf) {
-				csiBuf[csiLen] = c
-				csiLen++
-			}
 			return
 		}
+		if c >= 0x40 && c <= 0x7E {
+			applyCSILocked(c)
+			inCSI = false
+			inEsc = false
+			return
+		}
+		if csiLen < len(csiBuf) {
+			csiBuf[csiLen] = c
+			csiLen++
+		}
+		return
 	}
 
 	switch c {
@@ -342,9 +516,10 @@ func WriteChar(c byte) {
 		if nextTab > Cols {
 			nextTab = Cols
 		}
-		rr := rowIdx(curRow)
+		fg := effectiveFG()
+		row := screenRowPtr(curRow)
 		for curCol < nextTab {
-			ring[rr][curCol] = Cell{Ch: ' ', FG: curFG}
+			row[curCol] = Cell{Ch: ' ', FG: fg}
 			curCol++
 		}
 		if curCol >= Cols {
@@ -363,7 +538,7 @@ func WriteChar(c byte) {
 					scrollUpLocked()
 				}
 			}
-			ring[rowIdx(curRow)][curCol] = Cell{Ch: c, FG: curFG}
+			screenRowPtr(curRow)[curCol] = Cell{Ch: c, FG: effectiveFG()}
 			curCol++
 		}
 	}
@@ -375,9 +550,11 @@ func ScrollUp(n int) {
 		return
 	}
 	state := psci.SaveAndDisableIRQs()
-	viewOffset += n
-	if viewOffset > histLines {
-		viewOffset = histLines
+	if !inAltScreen {
+		viewOffset += n
+		if viewOffset > histLines {
+			viewOffset = histLines
+		}
 	}
 	psci.RestoreIRQs(state)
 }
@@ -388,9 +565,11 @@ func ScrollDown(n int) {
 		return
 	}
 	state := psci.SaveAndDisableIRQs()
-	viewOffset -= n
-	if viewOffset < 0 {
-		viewOffset = 0
+	if !inAltScreen {
+		viewOffset -= n
+		if viewOffset < 0 {
+			viewOffset = 0
+		}
 	}
 	psci.RestoreIRQs(state)
 }
@@ -418,15 +597,41 @@ func ScrollbackCount() int {
 	return h
 }
 
+// InAltScreen reports whether the terminal is currently displaying the alternate screen buffer.
+func InAltScreen() bool {
+	state := psci.SaveAndDisableIRQs()
+	v := inAltScreen
+	psci.RestoreIRQs(state)
+	return v
+}
+
+// CursorVisible reports whether the terminal cursor is currently visible (CSI ?25h/l).
+func CursorVisible() bool {
+	state := psci.SaveAndDisableIRQs()
+	v := cursorVisible
+	psci.RestoreIRQs(state)
+	return v
+}
+
 // Snapshot copies the current visible screen grid and cursor position for the GUI renderer.
-// When scrolled up into history, cursor row/col are returned as -1,-1.
+// When scrolled up into history or when the cursor is hidden, cursor row/col are returned as -1,-1.
 func Snapshot(dst *[Rows][Cols]Cell) (row, col int) {
 	state := psci.SaveAndDisableIRQs()
+	if inAltScreen {
+		*dst = altGrid
+		if cursorVisible {
+			row, col = curRow, curCol
+		} else {
+			row, col = -1, -1
+		}
+		psci.RestoreIRQs(state)
+		return row, col
+	}
 	start := (baseLine - viewOffset + ScrollbackRows) % ScrollbackRows
 	for r := 0; r < Rows; r++ {
 		dst[r] = ring[(start+r)%ScrollbackRows]
 	}
-	if viewOffset == 0 {
+	if viewOffset == 0 && cursorVisible {
 		row, col = curRow, curCol
 	} else {
 		row, col = -1, -1
@@ -438,7 +643,9 @@ func Snapshot(dst *[Rows][Cols]Cell) (row, col int) {
 // PushKey injects a byte from the GUI VirtIO keyboard into the shell's input queue.
 func PushKey(b byte) {
 	state := psci.SaveAndDisableIRQs()
-	viewOffset = 0
+	if !inAltScreen {
+		viewOffset = 0
+	}
 	next := (keyHead + 1) % keyBufLen
 	if next != keyTail {
 		keyBuf[keyHead] = b

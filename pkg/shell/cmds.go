@@ -8,6 +8,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
 	"github.com/JackFurton/operating-system-in-go/pkg/script"
 	"github.com/JackFurton/operating-system-in-go/pkg/smp"
+	"github.com/JackFurton/operating-system-in-go/pkg/term"
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 	"github.com/JackFurton/operating-system-in-go/pkg/trap"
 	"github.com/JackFurton/operating-system-in-go/pkg/uart"
@@ -19,8 +20,9 @@ var builtinNames = []string{
 	"help", "uname", "uptime", "meminfo", "free", "ps", "ls", "cd", "pwd",
 	"cat", "write", "touch", "mkdir", "rm", "mv", "cp", "stat", "hexdump",
 	"grep", "wc", "head", "tail", "find", "echo", "env", "export", "unset",
-	"sync", "spawn", "demo", "exec", "ifconfig", "ping", "nslookup", "curl", "cores", "edit",
-	"run", "calc", "clear", "gui", "reboot", "poweroff", "shutdown", "exit", "halt",
+	"sync", "spawn", "demo", "exec", "ifconfig", "ping", "nslookup", "curl",
+	"cores", "nano", "edit", "run", "calc", "history", "sleep", "clear", "gui",
+	"reboot", "poweroff", "shutdown", "exit", "halt",
 }
 
 func (s *Shell) dispatch(args []string, io *cmdIO) int {
@@ -106,14 +108,22 @@ func (s *Shell) dispatch(args []string, io *cmdIO) int {
 		return s.cmdCurl(rest, io)
 	case "cores":
 		return s.cmdCores(rest, io)
+	case "nano":
+		return s.cmdNano(rest, io)
 	case "edit":
-		s.cmdEdit(rest)
-		return 0
+		return s.cmdEdit(rest, io)
 	case "run":
 		return s.cmdRun(rest, io)
 	case "calc":
 		return s.cmdCalc(rest, io)
+	case "history":
+		return s.cmdHistory(rest, io)
+	case "sleep":
+		return s.cmdSleep(rest, io)
 	case "clear":
+		if io.isTTY() {
+			term.ResetScroll()
+		}
 		io.print("\x1b[2J\x1b[H")
 		return 0
 	case "gui":
@@ -186,12 +196,7 @@ func (s *Shell) runExecutable(target string, args []string, io *cmdIO) int {
 	}
 	// Fallback: run .gs script if it ends with .gs
 	if len(target) > 3 && target[len(target)-3:] == ".gs" {
-		eng := script.New()
-		if err := eng.Run(string(data)); err != nil {
-			io.errPrintf("run: %s: %s\n", target, err.Error())
-			return 1
-		}
-		return 0
+		return s.execScript(target, data, args, io)
 	}
 	io.errPrintf("%s: not a valid ELF64 binary\n", target)
 	return 126
@@ -203,15 +208,17 @@ func (s *Shell) cmdHelp(io *cmdIO) int {
 	} else {
 		io.println("GoOS Interactive Shell Commands:")
 	}
-	io.println("  Shell features: pipes (|), redirect (>, >>, <), chains (;, &&), quotes, $VAR, $PATH, Tab-complete")
+	io.println("  Shell features: pipes (|), redirect (>, >>, <), chains (;, &&), quotes, $VAR, $PATH, Tab, Ctrl-C")
 	io.println("  System:")
 	io.println("    help                  Show this command list")
 	io.println("    uname / uptime        Kernel info, uptime, timer ticks & IRQs")
 	io.println("    meminfo / ps          Memory (PMM/heap/MMU) & scheduled tasks")
 	io.println("    env / export / unset  Inspect or modify environment variables")
+	io.println("    history [-c]          Show or clear command history")
+	io.println("    sleep <ms>            Sleep for N milliseconds (Ctrl-C interruptible)")
 	io.println("    spawn [name] / demo   Spawn worker task or run IPC showcase")
 	io.println("    exec <bin> [args...]  Run an ELF64 binary in EL0 (or invoke via $PATH)")
-	io.println("    ifconfig / ping [ip]  Network interface stats & ICMP Echo")
+	io.println("    ifconfig / ping [ip]  Network interface stats & ICMP Echo (-c N)")
 	io.println("    nslookup <host>       Resolve hostname to IPv4 via DNS (10.0.2.3)")
 	io.println("    curl [-i] <url>       Fetch HTTP URL to stdout (pipe/redirect friendly)")
 	io.println("    cores [bench]         Show SMP cores (or run 4-core prime bench)")
@@ -232,9 +239,10 @@ func (s *Shell) cmdHelp(io *cmdIO) int {
 	io.println("    wc [-lwc] [file...]   Count lines, words, and bytes")
 	io.println("    head/tail [-n N] [f]  Show first or last N lines")
 	io.println("    find [dir] [-name p]  Recursively list matching paths")
-	io.println("    edit <file>           Interactive line editor (:p,:d,:i,:r,:w,:wq,:q)")
-	io.println("    run <script.gs>       Run a GoScript file")
-	io.println("    calc <expr> / echo    Evaluate arithmetic or print arguments")
+	io.println("    nano <file>           Full-screen ANSI TUI editor (^S save, ^X exit, ^F find)")
+	io.println("    edit [--tui] <file>   Line editor (:p,:d,:i,:r,:w,:wq,:q) or --tui for nano")
+	io.println("    run <file.gs> [args]  Run a GoScript v2 file (pipe & redirect friendly)")
+	io.println("    calc <expr> / echo    Evaluate GoScript expression or print arguments")
 	return 0
 }
 
@@ -344,12 +352,16 @@ func (s *Shell) cmdCD(args []string, io *cmdIO) int {
 
 func (s *Shell) cmdCat(args []string, io *cmdIO) int {
 	var buf [1024]byte
-	copyFile := func(f vfs.File) (byte, int) {
+	copyFile := func(f vfs.File) (byte, int, bool) {
 		var last byte
 		total := 0
 		for {
 			if io.broken {
 				break
+			}
+			if s.checkCtrlC() {
+				io.errPrintln("^C")
+				return last, total, true
 			}
 			n, err := f.Read(buf[:])
 			if n > 0 {
@@ -367,7 +379,7 @@ func (s *Shell) cmdCat(args []string, io *cmdIO) int {
 				break
 			}
 		}
-		return last, total
+		return last, total, false
 	}
 
 	if len(args) == 0 {
@@ -375,7 +387,10 @@ func (s *Shell) cmdCat(args []string, io *cmdIO) int {
 			io.errPrintln("usage: cat <file...>")
 			return 1
 		}
-		copyFile(io.in)
+		_, _, interrupted := copyFile(io.in)
+		if interrupted {
+			return 130
+		}
 		return 0
 	}
 
@@ -388,8 +403,11 @@ func (s *Shell) cmdCat(args []string, io *cmdIO) int {
 			status = 1
 			continue
 		}
-		last, total := copyFile(f)
+		last, total, interrupted := copyFile(f)
 		_ = f.Close()
+		if interrupted {
+			return 130
+		}
 		if io.isTTY() && total > 0 && last != '\n' {
 			io.println("")
 		}
@@ -637,6 +655,10 @@ func (s *Shell) cmdHexdump(args []string, io *cmdIO) int {
 		if io.broken {
 			break
 		}
+		if s.checkCtrlC() {
+			io.errPrintln("^C")
+			return 130
+		}
 		n, err := f.Read(chunk[:])
 		for i := 0; i < n; i++ {
 			row[rowN] = chunk[i]
@@ -712,7 +734,7 @@ func (s *Shell) cmdGrep(args []string, io *cmdIO) int {
 					io.writeBytes([]byte{'\n'})
 				}
 			}
-			return !io.broken
+			return !io.broken && !s.checkCtrlC()
 		})
 		if countOnly {
 			if label != "" {
@@ -1016,7 +1038,7 @@ func (s *Shell) cmdFind(args []string, io *cmdIO) int {
 
 	var walk func(path string, depth int)
 	walk = func(path string, depth int) {
-		if depth > 16 || io.broken {
+		if depth > 16 || io.broken || s.checkCtrlC() {
 			return
 		}
 		_, base := splitDirBase(path)
@@ -1200,20 +1222,42 @@ func (s *Shell) cmdPing(args []string, io *cmdIO) int {
 		io.errPrintln("ping: no VirtIO network device attached")
 		return 1
 	}
+	count := 3
 	target := net.GatewayIP
-	if len(args) > 0 {
-		if ip, ok := parseIPv4(args[0]); ok {
-			target = ip
+	hasTarget := false
+	for i := 0; i < len(args); i++ {
+		if args[i] == "-c" && i+1 < len(args) {
+			v := parseSmallInt(args[i+1])
+			if v <= 0 {
+				io.errPrintf("ping: invalid count: %s\n", args[i+1])
+				return 1
+			}
+			count = v
+			i++
+		} else if !hasTarget {
+			if ip, ok := parseIPv4(args[i]); ok {
+				target = ip
+				hasTarget = true
+			} else {
+				io.errPrintf("ping: invalid IPv4 address: %s\n", args[i])
+				return 1
+			}
 		} else {
-			io.errPrintf("ping: invalid IPv4 address: %s\n", args[0])
+			io.errPrintln("usage: ping [-c count] [ipv4]")
 			return 1
 		}
 	}
 	io.printf("PING %u.%u.%u.%u: 64 data bytes\n", target[0], target[1], target[2], target[3])
 	sent, recv := 0, 0
-	for seq := uint16(1); seq <= 3; seq++ {
+	interrupted := false
+	for seq := 1; seq <= count; seq++ {
+		if s.checkCtrlC() {
+			interrupted = true
+			io.errPrintln("^C")
+			break
+		}
 		sent++
-		rtt, ok := ns.Ping(target, seq)
+		rtt, ok := ns.Ping(target, uint16(seq))
 		if ok {
 			recv++
 			io.printf("64 bytes from %u.%u.%u.%u: icmp_seq=%u time=%u ms\n",
@@ -1221,12 +1265,19 @@ func (s *Shell) cmdPing(args []string, io *cmdIO) int {
 		} else {
 			io.printf("Request timeout for icmp_seq=%u\n", seq)
 		}
-		if seq < 3 {
-			sched.SleepMs(100)
+		if seq < count {
+			if s.sleepInterruptible(100) {
+				interrupted = true
+				io.errPrintln("^C")
+				break
+			}
 		}
 	}
 	io.printf("--- %u.%u.%u.%u ping statistics: %d transmitted, %d received ---\n",
 		target[0], target[1], target[2], target[3], sent, recv)
+	if interrupted {
+		return 130
+	}
 	if recv > 0 {
 		return 0
 	}
@@ -1341,9 +1392,26 @@ func (s *Shell) cmdCores(args []string, io *cmdIO) int {
 	return 0
 }
 
+func (s *Shell) execScript(path string, data []byte, args []string, io *cmdIO) int {
+	eng := script.New()
+	eng.SetOutput(io.print)
+	eng.SetArgs(args)
+	eng.SetPathResolver(s.resolvePath)
+	eng.SetInterrupt(s.checkCtrlC)
+	if err := eng.Run(string(data)); err != nil {
+		if err == script.ErrInterrupted {
+			io.errPrintln("^C")
+			return 130
+		}
+		io.errPrintf("run: %s: %s\n", path, err.Error())
+		return 1
+	}
+	return 0
+}
+
 func (s *Shell) cmdRun(args []string, io *cmdIO) int {
 	if len(args) == 0 {
-		io.errPrintln("usage: run <script.gs> (try: run /scripts/demo.gs)")
+		io.errPrintln("usage: run <script.gs> [args...] (try: run /scripts/demo.gs)")
 		return 1
 	}
 	p := s.resolvePath(args[0])
@@ -1352,12 +1420,12 @@ func (s *Shell) cmdRun(args []string, io *cmdIO) int {
 		io.errPrintf("run: %s: %s\n", p, err.Error())
 		return 1
 	}
-	eng := script.New()
-	if err := eng.Run(string(data)); err != nil {
-		io.errPrintf("run: %s: %s\n", p, err.Error())
-		return 1
+	scriptArgs := make([]string, len(args))
+	scriptArgs[0] = p
+	for i := 1; i < len(args); i++ {
+		scriptArgs[i] = args[i]
 	}
-	return 0
+	return s.execScript(p, data, scriptArgs, io)
 }
 
 func (s *Shell) cmdCalc(args []string, io *cmdIO) int {
@@ -1373,12 +1441,48 @@ func (s *Shell) cmdCalc(args []string, io *cmdIO) int {
 		expr += a
 	}
 	eng := script.New()
-	val, err := eng.Eval(expr)
+	eng.SetPathResolver(s.resolvePath)
+	val, err := eng.EvalValue(expr)
 	if err != nil {
 		io.errPrintf("calc: %s\n", err.Error())
 		return 1
 	}
-	io.printf("%d\n", val)
+	io.println(val.String())
+	return 0
+}
+
+func (s *Shell) cmdHistory(args []string, io *cmdIO) int {
+	if len(args) > 0 && args[0] == "-c" {
+		for i := range s.history {
+			s.history[i] = ""
+		}
+		s.histCount = 0
+		return 0
+	}
+	start := 0
+	if s.histCount > maxHistorySize {
+		start = s.histCount - maxHistorySize
+	}
+	for i := start; i < s.histCount; i++ {
+		io.printf("%4d  %s\n", i+1, s.history[i%maxHistorySize])
+	}
+	return 0
+}
+
+func (s *Shell) cmdSleep(args []string, io *cmdIO) int {
+	if len(args) != 1 {
+		io.errPrintln("usage: sleep <ms>")
+		return 1
+	}
+	ms := parseSmallInt(args[0])
+	if ms < 0 {
+		io.errPrintf("sleep: invalid duration: %s\n", args[0])
+		return 1
+	}
+	if s.sleepInterruptible(uint64(ms)) {
+		io.errPrintln("^C")
+		return 130
+	}
 	return 0
 }
 
