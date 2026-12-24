@@ -5,6 +5,7 @@ package net
 
 import (
 	"errors"
+	"unsafe"
 
 	"github.com/JackFurton/operating-system-in-go/pkg/ksync"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
@@ -24,10 +25,12 @@ const (
 
 	maxARPEntries = 16
 	maxEthFrame   = 1514
+	loRingSize    = 32
 )
 
 var (
-	// Standard QEMU user-mode networking (SLIRP) addresses.
+	// Standard QEMU user-mode networking (SLIRP) addresses and IPv4 loopback.
+	LoopbackIP  = [4]byte{127, 0, 0, 1}
 	LocalIP     = [4]byte{10, 0, 2, 15}
 	GatewayIP   = [4]byte{10, 0, 2, 2}
 	DNSServerIP = [4]byte{10, 0, 2, 3}
@@ -52,6 +55,11 @@ type arpEntry struct {
 	valid    bool
 }
 
+type loFrame struct {
+	length int
+	data   [maxEthFrame]byte
+}
+
 // Stack owns the VirtIO NIC, ARP cache, ping state, UDP sockets, and TCP/HTTP engine.
 type Stack struct {
 	Dev     *virtio.NetDevice
@@ -59,6 +67,14 @@ type Stack struct {
 
 	lock   ksync.SpinLock
 	txBusy bool
+
+	// In-kernel loopback ring for 127.0.0.0/8 and LocalIP (10.0.2.15), stored in BSS.
+	loLock    ksync.SpinLock
+	loRing    [loRingSize]loFrame
+	loHead    int
+	loTail    int
+	loCount   int
+	loPackets uint64
 
 	arpTable      [maxARPEntries]arpEntry
 	conns         [maxTCPConns]TCPConn
@@ -113,15 +129,80 @@ func (s *Stack) HTTPRequests() uint64 {
 	return n
 }
 
-// RunDaemon continuously polls the VirtIO NIC, dispatches incoming Ethernet frames,
-// and drives TCP retransmission & cleanup timers.
+// LoopbackPackets returns the total number of frames routed through the in-kernel loopback ring.
+func (s *Stack) LoopbackPackets() uint64 {
+	s.loLock.Lock()
+	n := s.loPackets
+	s.loLock.Unlock()
+	return n
+}
+
+func isLoopbackIP(ip [4]byte) bool {
+	return ip[0] == 127 || ip == LocalIP
+}
+
+func srcIPFor(dstIP [4]byte) [4]byte {
+	if dstIP[0] == 127 {
+		return dstIP
+	}
+	return LocalIP
+}
+
+func (s *Stack) enqueueLoopback(frame []byte) bool {
+	if len(frame) == 0 || len(frame) > maxEthFrame {
+		return false
+	}
+	s.loLock.Lock()
+	if s.loCount >= loRingSize {
+		s.loLock.Unlock()
+		return false
+	}
+	slot := &s.loRing[s.loTail]
+	slot.length = len(frame)
+	copy(slot.data[:len(frame)], frame)
+	s.loTail = (s.loTail + 1) % loRingSize
+	s.loCount++
+	s.loPackets++
+	s.loLock.Unlock()
+
+	if s.Dev != nil {
+		s.Dev.WakeRX()
+	}
+	return true
+}
+
+func (s *Stack) drainOneLoopback(dst []byte) (int, bool) {
+	s.loLock.Lock()
+	if s.loCount == 0 {
+		s.loLock.Unlock()
+		return 0, false
+	}
+	slot := &s.loRing[s.loHead]
+	n := slot.length
+	if n > len(dst) {
+		n = len(dst)
+	}
+	copy(dst[:n], slot.data[:n])
+	s.loHead = (s.loHead + 1) % loRingSize
+	s.loCount--
+	s.loLock.Unlock()
+	return n, true
+}
+
+// RunDaemon dispatches incoming VirtIO-Net and loopback frames and drives TCP
+// retransmission & cleanup timers, sleeping on VirtIO-Net RX IRQs when idle.
 func (s *Stack) RunDaemon() {
 	// Proactively resolve the QEMU SLIRP gateway MAC on boot.
 	s.sendARPRequest(GatewayIP)
 
 	for {
 		handled := 0
-		for handled < 16 {
+		for handled < 32 {
+			if n, ok := s.drainOneLoopback(s.rxBuf[:]); ok {
+				s.handleEthernet(s.rxBuf[:n])
+				handled++
+				continue
+			}
 			n, ok := s.Dev.TryRecvPacket(s.rxBuf[:])
 			if !ok {
 				break
@@ -131,7 +212,11 @@ func (s *Stack) RunDaemon() {
 		}
 		s.tickTCP()
 		if handled == 0 {
-			sched.SleepMs(5)
+			timeout := uint64(0)
+			if s.hasPendingTCPTimers() {
+				timeout = 25
+			}
+			s.Dev.WaitRX(timeout)
 		}
 	}
 }
@@ -144,8 +229,7 @@ func (s *Stack) acquireTX() {
 			s.lock.Unlock()
 			return
 		}
-		s.lock.Unlock()
-		sched.Yield()
+		s.lock.SleepOn(uintptr(unsafe.Pointer(&s.txBusy)))
 	}
 }
 
@@ -153,6 +237,7 @@ func (s *Stack) releaseTX() {
 	s.lock.Lock()
 	s.txBusy = false
 	s.lock.Unlock()
+	sched.WakeOne(uintptr(unsafe.Pointer(&s.txBusy)))
 }
 
 func (s *Stack) allocPortLocked() uint16 {
@@ -246,6 +331,9 @@ func (s *Stack) nextHopIP(targetIP [4]byte) [4]byte {
 }
 
 func (s *Stack) resolveNextHop(targetIP [4]byte, timeoutMs uint64) ([6]byte, bool) {
+	if isLoopbackIP(targetIP) {
+		return s.Dev.MAC(), true
+	}
 	nextHop := s.nextHopIP(targetIP)
 	if mac, ok := s.lookupARP(nextHop); ok {
 		return mac, true
@@ -347,14 +435,16 @@ func (s *Stack) handleIPv4(srcMAC [6]byte, pkt []byte) {
 	copy(srcIP[:], pkt[12:16])
 	copy(dstIP[:], pkt[16:20])
 
-	if dstIP != LocalIP {
+	if dstIP != LocalIP && dstIP[0] != 127 {
 		return
 	}
-	// Cache the sender MAC only for on-subnet hosts (gateway MAC for off-subnet).
-	if srcIP[0] == LocalIP[0] && srcIP[1] == LocalIP[1] && srcIP[2] == LocalIP[2] {
-		s.cacheARP(srcIP, srcMAC)
-	} else {
-		s.cacheARP(GatewayIP, srcMAC)
+	// Cache the sender MAC only for non-loopback packets.
+	if !isLoopbackIP(srcIP) && !isLoopbackIP(dstIP) {
+		if srcIP[0] == LocalIP[0] && srcIP[1] == LocalIP[1] && srcIP[2] == LocalIP[2] {
+			s.cacheARP(srcIP, srcMAC)
+		} else {
+			s.cacheARP(GatewayIP, srcMAC)
+		}
 	}
 
 	payload := pkt[ihl:totalLen]
@@ -362,14 +452,15 @@ func (s *Stack) handleIPv4(srcMAC [6]byte, pkt []byte) {
 	case ipProtoICMP:
 		s.handleICMP(srcMAC, srcIP, payload)
 	case ipProtoUDP:
-		s.handleUDP(srcMAC, srcIP, payload)
+		s.handleUDP(srcMAC, srcIP, dstIP, payload)
 	case ipProtoTCP:
 		s.handleTCP(srcMAC, srcIP, payload)
 	}
 }
 
 // transmitIPv4LockedTX fills Ethernet + IPv4 headers in s.txFrame for an L4 payload
-// already written into s.txFrame[34 : 34+payloadLen], then transmits the frame.
+// already written into s.txFrame[34 : 34+payloadLen], then transmits the frame
+// (routing 127.0.0.0/8 and LocalIP directly through the in-kernel loopback ring).
 // Caller MUST hold txBusy via acquireTX() and NOT hold s.lock.
 func (s *Stack) transmitIPv4LockedTX(dstMAC [6]byte, dstIP [4]byte, proto byte, payloadLen int) bool {
 	totalLen := 20 + payloadLen
@@ -382,6 +473,7 @@ func (s *Stack) transmitIPv4LockedTX(dstMAC [6]byte, dstIP [4]byte, proto byte, 
 	id := s.ipID
 	s.lock.Unlock()
 
+	srcIP := srcIPFor(dstIP)
 	mac := s.Dev.MAC()
 	copy(s.txFrame[0:6], dstMAC[:])
 	copy(s.txFrame[6:12], mac[:])
@@ -397,10 +489,13 @@ func (s *Stack) transmitIPv4LockedTX(dstMAC [6]byte, dstIP [4]byte, proto byte, 
 	ip[9] = proto
 	ip[10] = 0
 	ip[11] = 0
-	copy(ip[12:16], LocalIP[:])
+	copy(ip[12:16], srcIP[:])
 	copy(ip[16:20], dstIP[:])
 	putBE16(ip[10:12], checksum(ip))
 
+	if isLoopbackIP(dstIP) {
+		return s.enqueueLoopback(s.txFrame[:14+totalLen])
+	}
 	return s.Dev.SendPacket(s.txFrame[:14+totalLen])
 }
 
@@ -432,6 +527,14 @@ func (s *Stack) handleICMP(srcMAC [6]byte, srcIP [4]byte, icmp []byte) {
 		}
 		s.lock.Unlock()
 	}
+}
+
+// Ping sends an ICMP Echo Request to targetIP using the default network stack.
+func Ping(targetIP [4]byte, seq uint16) (uint64, bool) {
+	if activeStack == nil {
+		return 0, false
+	}
+	return activeStack.Ping(targetIP, seq)
 }
 
 // Ping sends an ICMP Echo Request to targetIP and waits up to 1500 ms for a reply.
@@ -472,6 +575,7 @@ func (s *Stack) Ping(targetIP [4]byte, seq uint16) (uint64, bool) {
 	s.releaseTX()
 
 	deadline := timer.UptimeMs() + 1500
+	yields := 0
 	for {
 		s.lock.Lock()
 		got := s.pingGot
@@ -483,7 +587,12 @@ func (s *Stack) Ping(targetIP [4]byte, seq uint16) (uint64, bool) {
 			return rtt, got
 		}
 		s.lock.Unlock()
-		sched.SleepMs(5)
+		if yields < 2 {
+			yields++
+			sched.Yield()
+		} else {
+			sched.SleepMs(5)
+		}
 	}
 }
 
@@ -516,10 +625,40 @@ func ParseIPv4(str string) ([4]byte, bool) {
 	return out, part == 4
 }
 
-// FormatIPv4 formats an IPv4 address as a dotted-quad string.
+// FormatIPv4 formats an IPv4 address as a dotted-quad string with a single allocation.
 func FormatIPv4(ip [4]byte) string {
-	return u64Str(uint64(ip[0])) + "." + u64Str(uint64(ip[1])) + "." +
-		u64Str(uint64(ip[2])) + "." + u64Str(uint64(ip[3]))
+	var buf [16]byte
+	n := formatIPv4Into(buf[:], ip)
+	return string(buf[:n])
+}
+
+func formatIPv4Into(dst []byte, ip [4]byte) int {
+	n := 0
+	for i := 0; i < 4; i++ {
+		if i > 0 {
+			dst[n] = '.'
+			n++
+		}
+		v := ip[i]
+		if v >= 100 {
+			dst[n] = '0' + v/100
+			n++
+			v %= 100
+			dst[n] = '0' + v/10
+			n++
+			dst[n] = '0' + v%10
+			n++
+		} else if v >= 10 {
+			dst[n] = '0' + v/10
+			n++
+			dst[n] = '0' + v%10
+			n++
+		} else {
+			dst[n] = '0' + v
+			n++
+		}
+	}
+	return n
 }
 
 func checksum(data []byte) uint16 {
