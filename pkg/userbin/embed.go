@@ -38,9 +38,16 @@ var httpgetELF []byte
 //go:embed bin/proctest.elf
 var proctestELF []byte
 
+//go:embed bin/ush.elf
+var ushELF []byte
+
+//go:embed bin/netcat.elf
+var netcatELF []byte
+
 // Install writes the bundled EL0 ELF64 user binaries into /bin on the VFS.
 func Install() {
 	_ = vfs.Mkdir("/bin")
+	_ = vfs.Mkdir("/tmp")
 	_ = vfs.WriteFile("/bin/hello", helloELF)
 	_ = vfs.WriteFile("/bin/fib", fibELF)
 	_ = vfs.WriteFile("/bin/fault", faultELF)
@@ -51,4 +58,6 @@ func Install() {
 	_ = vfs.WriteFile("/bin/sysinfo", sysinfoELF)
 	_ = vfs.WriteFile("/bin/httpget", httpgetELF)
 	_ = vfs.WriteFile("/bin/proctest", proctestELF)
+	_ = vfs.WriteFile("/bin/ush", ushELF)
+	_ = vfs.WriteFile("/bin/netcat", netcatELF)
 }

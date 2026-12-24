@@ -17,10 +17,12 @@ typedef int64_t        ssize_t;
 #endif
 
 /* Linux AArch64-compatible POSIX syscall numbers (passed in x8). */
+#define SYS_GETCWD      17
 #define SYS_DUP2        24
 #define SYS_MKDIR       34
 #define SYS_UNLINK      35
 #define SYS_RENAME      38
+#define SYS_CHDIR       49
 #define SYS_OPEN        56
 #define SYS_CLOSE       57
 #define SYS_PIPE        59
@@ -35,11 +37,23 @@ typedef int64_t        ssize_t;
 #define SYS_YIELD       124
 #define SYS_KILL        129
 #define SYS_GETPID      172
+#define SYS_SOCKET      198
+#define SYS_CONNECT     203
+#define SYS_SENDTO      206
+#define SYS_RECVFROM    207
 #define SYS_BRK         214
 #define SYS_SPAWN       220
 #define SYS_WAITPID     260
 #define SYS_HTTP_GET    300
 #define SYS_DNS_RESOLVE 301
+
+/* POSIX socket constants. */
+#define AF_INET         2
+#define SOCK_STREAM     1
+#define SOCK_DGRAM      2
+#define IPPROTO_IP      0
+#define IPPROTO_TCP     6
+#define IPPROTO_UDP     17
 
 /* Open flags (matching pkg/vfs). */
 #define O_RDONLY 0x000
@@ -81,11 +95,23 @@ typedef int64_t        ssize_t;
 #define ENOSPC       28
 #define ESPIPE       29
 #define EROFS        30
-#define EPIPE        32
-#define ENAMETOOLONG 36
-#define ENOSYS       38
-#define ENOTEMPTY    39
-#define ENETUNREACH  101
+#define EPIPE           32
+#define ERANGE          34
+#define ENAMETOOLONG    36
+#define ENOSYS          38
+#define ENOTEMPTY       39
+#define ENOTSOCK        88
+#define EDESTADDRREQ    89
+#define EMSGSIZE        90
+#define EPROTONOSUPPORT 93
+#define EOPNOTSUPP      95
+#define EAFNOSUPPORT    97
+#define ENETUNREACH     101
+#define ECONNRESET      104
+#define EISCONN         106
+#define ENOTCONN        107
+#define ETIMEDOUT       110
+#define ECONNREFUSED    111
 
 typedef struct {
     uint64_t size;
@@ -100,6 +126,26 @@ typedef struct {
     uint64_t mtime;
     char     name[48];
 } user_dirent_t;
+
+/*
+ * Fixed 8-byte IPv4 socket address passed to sys_connect / sys_sendto / sys_recvfrom:
+ *   - family: AF_INET (2), host byte order (little-endian on AArch64)
+ *   - port:   TCP/UDP port in NETWORK BYTE ORDER (big-endian; use htons(port))
+ *   - ip[4]:  IPv4 octets in network order, e.g. {10, 0, 2, 2}
+ */
+typedef struct {
+    uint16_t family;
+    uint16_t port;
+    uint8_t  ip[4];
+} user_sockaddr_in_t;
+
+static inline uint16_t htons(uint16_t v) {
+    return (uint16_t)((v << 8) | (v >> 8));
+}
+
+static inline uint16_t ntohs(uint16_t v) {
+    return htons(v);
+}
 
 /* --- Raw AArch64 SVC #0 syscall primitives --- */
 
@@ -122,7 +168,50 @@ static inline int64_t syscall4(uint64_t num, uint64_t a0, uint64_t a1, uint64_t 
     return (int64_t)x0;
 }
 
+static inline int64_t syscall6(uint64_t num, uint64_t a0, uint64_t a1, uint64_t a2,
+                               uint64_t a3, uint64_t a4, uint64_t a5) {
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    register uint64_t x4 __asm__("x4") = a4;
+    register uint64_t x5 __asm__("x5") = a5;
+    register uint64_t x8 __asm__("x8") = num;
+    __asm__ volatile("svc #0"
+        : "+r"(x0)
+        : "r"(x1), "r"(x2), "r"(x3), "r"(x4), "r"(x5), "r"(x8)
+        : "memory");
+    return (int64_t)x0;
+}
+
 /* --- Syscall wrappers --- */
+
+/* Copies NUL-terminated cwd into buf; returns bytes written (incl. NUL) or -ERRNO. */
+static inline int64_t sys_getcwd(char *buf, uint64_t size) {
+    return syscall3(SYS_GETCWD, (uint64_t)buf, size, 0);
+}
+
+static inline int64_t sys_chdir(const char *path) {
+    return syscall3(SYS_CHDIR, (uint64_t)path, 0, 0);
+}
+
+static inline int64_t sys_socket(int domain, int type, int protocol) {
+    return syscall3(SYS_SOCKET, (uint64_t)domain, (uint64_t)type, (uint64_t)protocol);
+}
+
+static inline int64_t sys_connect(int fd, const user_sockaddr_in_t *addr, uint64_t addrlen) {
+    return syscall3(SYS_CONNECT, (uint64_t)fd, (uint64_t)addr, addrlen);
+}
+
+static inline int64_t sys_sendto(int fd, const void *buf, uint64_t len, uint64_t flags,
+                                 const user_sockaddr_in_t *addr, uint64_t addrlen) {
+    return syscall6(SYS_SENDTO, (uint64_t)fd, (uint64_t)buf, len, flags, (uint64_t)addr, addrlen);
+}
+
+static inline int64_t sys_recvfrom(int fd, void *buf, uint64_t len, uint64_t flags,
+                                   user_sockaddr_in_t *src_addr, uint32_t *addrlen) {
+    return syscall6(SYS_RECVFROM, (uint64_t)fd, (uint64_t)buf, len, flags, (uint64_t)src_addr, (uint64_t)addrlen);
+}
 
 static inline int64_t sys_read(int fd, void *buf, uint64_t len) {
     return syscall3(SYS_READ, (uint64_t)fd, (uint64_t)buf, len);
@@ -262,6 +351,17 @@ static inline int strncmp(const char *a, const char *b, size_t n) {
         }
     }
     return 0;
+}
+
+static inline const char *strchr(const char *s, int c) {
+    char target = (char)c;
+    while (*s != '\0') {
+        if (*s == target) {
+            return s;
+        }
+        s++;
+    }
+    return target == '\0' ? s : NULL;
 }
 
 static inline const char *strstr(const char *haystack, const char *needle) {

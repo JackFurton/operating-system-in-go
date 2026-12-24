@@ -12,7 +12,7 @@ static const char *type_label(uint32_t t) {
 
 __attribute__((section(".text.start")))
 void _start(uint64_t argc, char **argv) {
-    const char *path = "/";
+    const char *path = ".";
     if (argc > 1 && argv != NULL && argv[1] != NULL && argv[1][0] != '\0') {
         path = argv[1];
     }
