@@ -1,7 +1,8 @@
 // Package user implements GoOS's EL0 userspace runtime: per-process isolated
-// AArch64 TTBR0_EL1 address spaces, an ELF64 binary loader with W^X enforcement,
-// argc/argv stack setup, dynamic heap (SYS_BRK), SVC #0 syscall dispatch with
-// safe user-pointer validation, and preemptively scheduled multi-process EL0 execution.
+// AArch64 TTBR0_EL1 address spaces, per-process POSIX file descriptor tables,
+// an ELF64 binary loader with W^X enforcement, argc/argv stack setup, dynamic
+// heap (SYS_BRK), SVC #0 POSIX syscall dispatch with safe user-pointer
+// validation, and preemptively scheduled multi-process EL0 execution.
 package user
 
 import (
@@ -13,8 +14,8 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
-	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 	"github.com/JackFurton/operating-system-in-go/pkg/trap"
+	"github.com/JackFurton/operating-system-in-go/pkg/vfs"
 )
 
 const (
@@ -23,26 +24,9 @@ const (
 	UserStackTop uintptr = 0x80104000
 	UserStackPgs         = 4 // 16 KiB user stack (0x80100000..0x80104000)
 
-	MaxProcs       = 16
-	maxArgc        = 32
-	maxArgBytes    = 2048
-	maxSysWriteLen = 4096
-
-	// Linux AArch64-compatible syscall numbers (passed in x8).
-	SysWrite  uint64 = 64
-	SysExit   uint64 = 93
-	SysSleep  uint64 = 101
-	SysUptime uint64 = 102
-	SysYield  uint64 = 124
-	SysGetPID uint64 = 172
-	SysBrk    uint64 = 214
-
-	// Legacy/compact alias also accepted for SysBrk.
-	sysBrkCompat uint64 = 6
-
-	errEBADF  uint64 = ^uint64(8)  // -9  (-EBADF)
-	errEFAULT uint64 = ^uint64(13) // -14 (-EFAULT)
-	errENOSYS uint64 = ^uint64(37) // -38 (-ENOSYS)
+	MaxProcs    = 16
+	maxArgc     = 32
+	maxArgBytes = 2048
 
 	ecSVC64 uint64 = 0x15
 
@@ -97,6 +81,7 @@ type userProc struct {
 	brkMax   uintptr
 	exitCode int64
 	retCtx   RetCtx
+	fds      [MaxFDs]*openFile
 }
 
 func (p *userProc) waitKey() uintptr {
@@ -123,7 +108,14 @@ func ExecELF(elf []byte) (int64, error) {
 // ExecELFArgs loads and synchronously runs an AArch64 ELF64 binary with the
 // given process name and argv strings, returning its exit status.
 func ExecELFArgs(name string, elfData []byte, args []string) (int64, error) {
-	pid, err := SpawnELF(name, elfData, args)
+	return ExecELFIO(name, elfData, args, nil, nil, nil)
+}
+
+// ExecELFIO loads and synchronously runs an AArch64 ELF64 binary with optional
+// redirected stdin, stdout, and stderr vfs.File handles (nil defaults to the
+// kernel console). All process FDs are closed cleanly on exit, fault, or kill.
+func ExecELFIO(name string, elfData []byte, args []string, stdin, stdout, stderr vfs.File) (int64, error) {
+	pid, err := SpawnELFIO(name, elfData, args, stdin, stdout, stderr)
 	if err != nil {
 		return -1, err
 	}
@@ -138,6 +130,48 @@ func ExecELFArgs(name string, elfData []byte, args []string) (int64, error) {
 // address space and spawns a preemptively scheduled kernel task to run it in EL0.
 // Returns the process ID (matching its scheduler TID and SYS_GETPID).
 func SpawnELF(name string, elfData []byte, args []string) (int, error) {
+	return SpawnELFIO(name, elfData, args, nil, nil, nil)
+}
+
+// SpawnELFIO loads an AArch64 ELF64 binary into a fresh per-process TTBR0_EL1
+// address space with optional redirected stdin/stdout/stderr vfs.File handles
+// (nil defaults to console) and spawns a preemptively scheduled task to run it.
+func SpawnELFIO(name string, elfData []byte, args []string, stdin, stdout, stderr vfs.File) (int, error) {
+	stdFDs, ok := initStdFDs(stdin, stdout, stderr)
+	if !ok {
+		return -1, ErrBusy
+	}
+	pid, err := spawnELFInternal(name, elfData, args, stdFDs, false)
+	if err != nil {
+		for i := 0; i < 3; i++ {
+			stdFDs[i].discardWithoutClose()
+		}
+		return -1, err
+	}
+	return pid, nil
+}
+
+// spawnELFWithOpenFiles spawns an EL0 child inheriting refcounted *openFile
+// entries from a parent process (used by SYS_SPAWN).
+func spawnELFWithOpenFiles(name string, elfData []byte, args []string, inherited [3]*openFile) (int, error) {
+	for i := 0; i < 3; i++ {
+		if inherited[i] != nil {
+			inherited[i].incRef()
+		}
+	}
+	pid, err := spawnELFInternal(name, elfData, args, inherited, true)
+	if err != nil {
+		for i := 0; i < 3; i++ {
+			if inherited[i] != nil {
+				inherited[i].release()
+			}
+		}
+		return -1, err
+	}
+	return pid, nil
+}
+
+func spawnELFInternal(name string, elfData []byte, args []string, stdFDs [3]*openFile, _ bool) (int, error) {
 	if name == "" {
 		name = "el0"
 	}
@@ -182,6 +216,9 @@ func SpawnELF(name string, elfData []byte, args []string) (int, error) {
 	p.brkBase = brkBase
 	p.brkCur = brkBase
 	p.brkMax = stackGuard
+	p.fds[0] = stdFDs[0]
+	p.fds[1] = stdFDs[1]
+	p.fds[2] = stdFDs[2]
 
 	tid := sched.SpawnArgWithTTBR0(name, runProcEntry, uintptr(slot), uint64(rootL1))
 	if tid == 0 {
@@ -206,6 +243,9 @@ func WaitPID(pid int) (int64, bool) {
 		return -1, false
 	}
 	for {
+		if sched.IsKilled() {
+			return -9, false
+		}
 		procLock.Lock()
 		idx := -1
 		for i := 0; i < MaxProcs; i++ {
@@ -249,6 +289,8 @@ func runProcEntry(slot uintptr) {
 	}
 	sched.SetCurrentTTBR0(0)
 
+	// Always close all open FDs on exit, fault, or kill before destroying address space.
+	closeAllFDs(p)
 	mm.DestroyUserPageTable(rootL1)
 
 	procLock.Lock()
@@ -491,102 +533,6 @@ func setupUserArgv(rootL1 uintptr, args []string) (userSP uintptr, argc uint64, 
 	return userSP, uint64(count), argvVA, true
 }
 
-func copyStringToUser(rootL1, dstVA uintptr, s string) bool {
-	var nul [1]byte
-	for i := 0; i < len(s); i++ {
-		b := [1]byte{s[i]}
-		if !copyToUser(rootL1, dstVA+uintptr(i), b[:]) {
-			return false
-		}
-	}
-	return copyToUser(rootL1, dstVA+uintptr(len(s)), nul[:])
-}
-
-func writeUserU64(rootL1, dstVA uintptr, val uint64) bool {
-	var buf [8]byte
-	buf[0] = byte(val)
-	buf[1] = byte(val >> 8)
-	buf[2] = byte(val >> 16)
-	buf[3] = byte(val >> 24)
-	buf[4] = byte(val >> 32)
-	buf[5] = byte(val >> 40)
-	buf[6] = byte(val >> 48)
-	buf[7] = byte(val >> 56)
-	return copyToUser(rootL1, dstVA, buf[:])
-}
-
-func validateUserReadable(rootL1, userVA, length uintptr) bool {
-	if length == 0 {
-		return true
-	}
-	// Overflow-safe bounds check inside EL0 VA window.
-	if userVA < UserBaseVA || userVA >= UserLimitVA || length > UserLimitVA-userVA {
-		return false
-	}
-	end := userVA + length
-	for va := userVA &^ (mm.PageSize - 1); va < end; va += mm.PageSize {
-		_, attrs, ok := mm.TranslateIn(rootL1, va)
-		if !ok || (attrs&mm.AttrAPUserBit) == 0 {
-			return false
-		}
-	}
-	return true
-}
-
-func copyFromUser(rootL1, userVA uintptr, dst []byte) bool {
-	n := uintptr(len(dst))
-	if n == 0 {
-		return true
-	}
-	if userVA < UserBaseVA || userVA >= UserLimitVA || n > UserLimitVA-userVA {
-		return false
-	}
-	off := uintptr(0)
-	for off < n {
-		va := userVA + off
-		pa, attrs, ok := mm.TranslateIn(rootL1, va)
-		if !ok || (attrs&mm.AttrAPUserBit) == 0 {
-			return false
-		}
-		pageRem := mm.PageSize - (va & (mm.PageSize - 1))
-		chunk := n - off
-		if chunk > pageRem {
-			chunk = pageRem
-		}
-		src := unsafe.Slice((*byte)(unsafe.Pointer(pa)), chunk)
-		copy(dst[off:off+chunk], src)
-		off += chunk
-	}
-	return true
-}
-
-func copyToUser(rootL1, userVA uintptr, src []byte) bool {
-	n := uintptr(len(src))
-	if n == 0 {
-		return true
-	}
-	if userVA < UserBaseVA || userVA >= UserLimitVA || n > UserLimitVA-userVA {
-		return false
-	}
-	off := uintptr(0)
-	for off < n {
-		va := userVA + off
-		pa, attrs, ok := mm.TranslateIn(rootL1, va)
-		if !ok || (attrs&mm.AttrAPUserBit) == 0 || (attrs&mm.AttrAPROBit) != 0 {
-			return false
-		}
-		pageRem := mm.PageSize - (va & (mm.PageSize - 1))
-		chunk := n - off
-		if chunk > pageRem {
-			chunk = pageRem
-		}
-		dst := unsafe.Slice((*byte)(unsafe.Pointer(pa)), chunk)
-		copy(dst, src[off:off+chunk])
-		off += chunk
-	}
-	return true
-}
-
 func handleSysBrk(p *userProc, req uintptr) uintptr {
 	if req == 0 {
 		return p.brkCur
@@ -662,75 +608,15 @@ func handleLowerSync(frame *trap.TrapFrame, esr uint64, far uint64) {
 		return
 	}
 
-	sysNum := frame.X[8]
-	switch sysNum {
-	case SysWrite:
-		fd := frame.X[0]
-		bufVA := uintptr(frame.X[1])
-		length := uintptr(frame.X[2])
-		if fd != 1 && fd != 2 {
-			frame.X[0] = errEBADF
-			return
-		}
-		if length > maxSysWriteLen || !validateUserReadable(p.rootL1, bufVA, length) {
-			frame.X[0] = errEFAULT
-			return
-		}
-		// Copy via verified physical pages in stack chunks so EL1 never dereferences user VAs.
-		var kbuf [256]byte
-		written := uintptr(0)
-		for written < length {
-			chunk := length - written
-			if chunk > uintptr(len(kbuf)) {
-				chunk = uintptr(len(kbuf))
-			}
-			if !copyFromUser(p.rootL1, bufVA+written, kbuf[:chunk]) {
-				frame.X[0] = errEFAULT
-				return
-			}
-			psci.EnableIRQs()
-			for i := uintptr(0); i < chunk; i++ {
-				kfmt.Printf("%c", kbuf[i])
-			}
-			psci.DisableIRQs()
-			written += chunk
-		}
-		frame.X[0] = uint64(length)
-
-	case SysExit:
+	if frame.X[8] == SysExit {
 		code := int64(frame.X[0])
 		exitUserMode(&p.retCtx, code)
-
-	case SysGetPID:
-		frame.X[0] = uint64(p.pid)
-
-	case SysUptime:
-		frame.X[0] = timer.UptimeMs()
-
-	case SysYield:
-		psci.EnableIRQs()
-		sched.Yield()
-		psci.DisableIRQs()
-		frame.X[0] = 0
-
-	case SysSleep:
-		ms := frame.X[0]
-		if ms > 5000 {
-			ms = 5000
-		}
-		psci.EnableIRQs()
-		sched.SleepMs(ms)
-		psci.DisableIRQs()
-		frame.X[0] = 0
-
-	case SysBrk, sysBrkCompat:
-		req := uintptr(frame.X[0])
-		frame.X[0] = uint64(handleSysBrk(p, req))
-
-	default:
-		kfmt.Printf("[el0-syscall] Unknown syscall #%u from ELR=%p\n", sysNum, frame.ELR)
-		frame.X[0] = errENOSYS
 	}
+
+	psci.EnableIRQs()
+	res := dispatchSyscall(p, frame)
+	psci.DisableIRQs()
+	frame.X[0] = res
 
 	if sched.IsKilled() {
 		exitUserMode(&p.retCtx, -9)
