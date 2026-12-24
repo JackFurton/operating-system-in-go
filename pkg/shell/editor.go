@@ -33,7 +33,7 @@ func (s *Shell) cmdEdit(args []string) {
 	}
 
 	kfmt.Printf("%sGoOS Editor: %s (%d lines)%s\n", ansiCyan, path, len(lines), ansiReset)
-	kfmt.Println("Commands: :p (print), :d <n> (delete line), :c (clear), :w (save), :wq (save & quit), :q (quit)")
+	kfmt.Println("Commands: :p (print), :d <n> (delete), :i <n> <text> (insert), :r <n> <text> (replace), :c (clear), :w (save), :wq (save & quit), :q (quit)")
 	kfmt.Println("Any other text appends a new line.")
 
 	printBuf := func() {
@@ -47,15 +47,21 @@ func (s *Shell) cmdEdit(args []string) {
 	}
 
 	saveBuf := func() bool {
-		content := ""
+		// Pre-size single buffer instead of O(N^2) string concatenation.
+		total := 0
 		for _, ln := range lines {
-			content += ln + "\n"
+			total += len(ln) + 1
 		}
-		if err := vfs.WriteFile(path, []byte(content)); err != nil {
+		out := make([]byte, 0, total)
+		for _, ln := range lines {
+			out = append(out, ln...)
+			out = append(out, '\n')
+		}
+		if err := vfs.WriteFile(path, out); err != nil {
 			kfmt.Printf("%sedit: save failed: %s%s\n", ansiRed, err.Error(), ansiReset)
 			return false
 		}
-		kfmt.Printf("%ssaved %d bytes (%d lines) to %s%s\n", ansiGreen, len(content), len(lines), path, ansiReset)
+		kfmt.Printf("%ssaved %d bytes (%d lines) to %s%s\n", ansiGreen, len(out), len(lines), path, ansiReset)
 		return true
 	}
 
@@ -79,12 +85,46 @@ func (s *Shell) cmdEdit(args []string) {
 		case line == ":q":
 			return
 		case len(line) >= 3 && line[:3] == ":d ":
-			idx := parseSmallInt(line[3:])
+			idx := parseSmallInt(trimWS(line[3:]))
 			if idx < 1 || idx > len(lines) {
 				kfmt.Println("edit: invalid line number")
 			} else {
 				lines = append(lines[:idx-1], lines[idx:]...)
 				kfmt.Printf("deleted line %d\n", idx)
+			}
+		case len(line) >= 3 && line[:3] == ":i ":
+			rest := trimWS(line[3:])
+			sp := indexByte(rest, ' ')
+			if sp <= 0 {
+				kfmt.Println("usage: :i <line> <text>")
+				continue
+			}
+			idx := parseSmallInt(rest[:sp])
+			txt := rest[sp+1:]
+			if idx < 1 || idx > len(lines)+1 {
+				kfmt.Println("edit: invalid line number")
+			} else {
+				lines = append(lines, "")
+				for j := len(lines) - 1; j > idx-1; j-- {
+					lines[j] = lines[j-1]
+				}
+				lines[idx-1] = txt
+				kfmt.Printf("inserted line %d\n", idx)
+			}
+		case len(line) >= 3 && line[:3] == ":r ":
+			rest := trimWS(line[3:])
+			sp := indexByte(rest, ' ')
+			if sp <= 0 {
+				kfmt.Println("usage: :r <line> <text>")
+				continue
+			}
+			idx := parseSmallInt(rest[:sp])
+			txt := rest[sp+1:]
+			if idx < 1 || idx > len(lines) {
+				kfmt.Println("edit: invalid line number")
+			} else {
+				lines[idx-1] = txt
+				kfmt.Printf("replaced line %d\n", idx)
 			}
 		default:
 			lines = append(lines, line)
@@ -93,6 +133,9 @@ func (s *Shell) cmdEdit(args []string) {
 }
 
 func parseSmallInt(s string) int {
+	if len(s) == 0 {
+		return -1
+	}
 	val := 0
 	for i := 0; i < len(s); i++ {
 		if s[i] < '0' || s[i] > '9' {
