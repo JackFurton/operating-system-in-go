@@ -14,6 +14,10 @@ const (
 	netFeatureMAC uint32 = 1 << 5
 	netHdrSize           = 12 // VirtIO 1.0+ virtio_net_hdr size
 	netBufStride         = 2048
+
+	timerNone     uint8 = 0
+	timerSpawning uint8 = 1
+	timerRunning  uint8 = 2
 )
 
 // NetDevice represents an initialized VirtIO 1.2 MMIO network card.
@@ -31,10 +35,10 @@ type NetDevice struct {
 	txCount uint64
 
 	// Protected by trans.irqLock:
-	wakePending  bool
-	wakeSeq      uint64
-	rxWaitEnd    uint64
-	timerSpawned bool
+	wakePending bool
+	wakeSeq     uint64
+	rxWaitEnd   uint64
+	timerState  uint8
 }
 
 // InitNet discovers and initializes the first VirtIO MMIO network device.
@@ -135,19 +139,26 @@ func (n *NetDevice) WakeRX() {
 
 func (n *NetDevice) ensureTimer() bool {
 	n.trans.irqLock.Lock()
-	if n.timerSpawned {
+	switch n.timerState {
+	case timerRunning:
 		n.trans.irqLock.Unlock()
 		return true
+	case timerSpawning:
+		n.trans.irqLock.Unlock()
+		return false
 	}
-	n.timerSpawned = true
+	n.timerState = timerSpawning
 	n.trans.irqLock.Unlock()
 
 	if sched.Spawn("net-timer", n.rxTimerLoop) == 0 {
 		n.trans.irqLock.Lock()
-		n.timerSpawned = false
+		n.timerState = timerNone
 		n.trans.irqLock.Unlock()
 		return false
 	}
+	n.trans.irqLock.Lock()
+	n.timerState = timerRunning
+	n.trans.irqLock.Unlock()
 	return true
 }
 
@@ -343,16 +354,22 @@ func (n *NetDevice) SendPacket(frame []byte) bool {
 		}
 	}
 
+	completed := n.txq.UsedIdxVolatile() == expected
+
 	n.txLock.Lock()
-	n.txq.LastUsedIdx = expected
+	if completed {
+		n.txq.LastUsedIdx = expected
+		n.txCount++
+	} else {
+		n.txq.LastUsedIdx = n.txq.UsedIdxVolatile()
+	}
 	if !n.trans.irqEnabled {
 		n.trans.AckInterrupt()
 	}
-	n.txCount++
 	n.txBusy = false
 	n.txLock.Unlock()
 	sched.WakeOne(uintptr(unsafe.Pointer(&n.txBusy)))
-	return true
+	return completed
 }
 
 // TryRecvPacket checks for a received Ethernet frame, copies it into dst

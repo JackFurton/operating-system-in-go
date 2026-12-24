@@ -121,7 +121,9 @@ func zeroAligned16(addr, n uintptr) {
 //go:noinline
 func goosSMPAlloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
 	_ = layout
-	if size > ^uintptr(0)-15 {
+	// Guard against uintptr/int overflow in 16-byte alignment, page rounding, and chunkBytes.
+	const maxAllocBytes = uintptr(1<<24) * mm.PageSize // 64 GiB upper sanity bound
+	if size > ^uintptr(0)-(mm.PageSize-1) || size > maxAllocBytes {
 		goosAllocOOM(size)
 		for {
 			psci.WFI()
