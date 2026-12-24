@@ -1,8 +1,9 @@
 //go:build ignore
 
-// record_demo boots GoOS headlessly in QEMU with ramfb + virtio-keyboard,
-// drives the serial shell and VirtIO keyboard over QMP, captures frames via
-// QMP screendump, and encodes lossless-palette animated GIFs.
+// record_demo boots GoOS headlessly in QEMU with ramfb + virtio-keyboard +
+// virtio-tablet, drives the serial shell, VirtIO keyboard, and VirtIO tablet
+// pointer over QMP, captures frames via QMP screendump, and encodes
+// palette-optimized animated GIFs.
 //
 // Usage:
 //   go run scripts/record_demo.go [all|terminal|snake|life] [kernel.elf] [out.gif]
@@ -79,11 +80,69 @@ func (q *qmpConn) exec(cmd map[string]any) error {
 }
 
 func (q *qmpConn) sendKey(qcode string) error {
+	return q.sendKeys(qcode)
+}
+
+func (q *qmpConn) sendKeys(qcodes ...string) error {
+	keys := make([]map[string]any, 0, len(qcodes))
+	for _, kc := range qcodes {
+		keys = append(keys, map[string]any{"type": "qcode", "data": kc})
+	}
 	return q.exec(map[string]any{
 		"execute": "send-key",
 		"arguments": map[string]any{
-			"keys": []map[string]any{
-				{"type": "qcode", "data": qcode},
+			"keys": keys,
+		},
+	})
+}
+
+func (q *qmpConn) movePointer(x, y int) error {
+	if x < 0 {
+		x = 0
+	}
+	if x > 799 {
+		x = 799
+	}
+	if y < 0 {
+		y = 0
+	}
+	if y > 599 {
+		y = 599
+	}
+	absX := (x * 32767) / 799
+	absY := (y * 32767) / 599
+	return q.exec(map[string]any{
+		"execute": "input-send-event",
+		"arguments": map[string]any{
+			"events": []map[string]any{
+				{"type": "abs", "data": map[string]any{"axis": "x", "value": absX}},
+				{"type": "abs", "data": map[string]any{"axis": "y", "value": absY}},
+			},
+		},
+	})
+}
+
+func (q *qmpConn) clickPointer(x, y int) error {
+	if err := q.movePointer(x, y); err != nil {
+		return err
+	}
+	time.Sleep(60 * time.Millisecond)
+	if err := q.exec(map[string]any{
+		"execute": "input-send-event",
+		"arguments": map[string]any{
+			"events": []map[string]any{
+				{"type": "btn", "data": map[string]any{"down": true, "button": "left"}},
+			},
+		},
+	}); err != nil {
+		return err
+	}
+	time.Sleep(55 * time.Millisecond)
+	return q.exec(map[string]any{
+		"execute": "input-send-event",
+		"arguments": map[string]any{
+			"events": []map[string]any{
+				{"type": "btn", "data": map[string]any{"down": false, "button": "left"}},
 			},
 		},
 	})
@@ -151,12 +210,12 @@ func loadPPM(path string, delay int) (rawFrame, error) {
 	return rawFrame{w: w, h: h, rgb: rgb, delay: delay}, nil
 }
 
-// findColorCenter scans the Snake playfield (70..730, 122..540) for an exact RGB color.
+// findColorCenter scans the windowed Snake playfield for an exact RGB color.
 func findColorCenter(f rawFrame, r, g, b byte) (cx, cy int, ok bool) {
 	var sumX, sumY, cnt int
-	for y := 122; y < 540 && y < f.h; y += 2 {
+	for y := 100; y < 515 && y < f.h; y += 2 {
 		row := y * f.w * 3
-		for x := 70; x < 730 && x < f.w; x += 2 {
+		for x := 105; x < 690 && x < f.w; x += 2 {
 			p := row + x*3
 			if f.rgb[p] == r && f.rgb[p+1] == g && f.rgb[p+2] == b {
 				sumX += x
@@ -325,6 +384,7 @@ func main() {
 		"-device", "virtio-net-device,netdev=net0",
 		"-device", "ramfb",
 		"-device", "virtio-keyboard-device",
+		"-device", "virtio-tablet-device",
 		"-serial", "stdio",
 		"-qmp", fmt.Sprintf("unix:%s,server,nowait", sock),
 		"-kernel", kernel,
@@ -380,29 +440,30 @@ func main() {
 		_, _ = io.WriteString(stdin, "\n")
 	}
 
-	time.Sleep(1100 * time.Millisecond)
+	// Wait for 4-core SMP boot, GoFS v2 mount, network stack, and compositing WM init.
+	time.Sleep(1800 * time.Millisecond)
 
 	switch scene {
 	case "terminal":
 		fmt.Println("[demo-gif] Recording focused GUI Terminal showcase...")
-		_ = qmp.sendKey("5")
+		_ = qmp.sendKeys("alt", "5")
 		time.Sleep(180 * time.Millisecond)
-		capture(45)
+		capture(50)
 
 		cmds := []struct {
 			cmd   string
 			wait  time.Duration
 			pause int
 		}{
-			{"cores bench", 250 * time.Millisecond, 90},
-			{"exec /bin/hello", 280 * time.Millisecond, 90},
-			{"exec /bin/fib", 250 * time.Millisecond, 85},
-			{"exec /bin/fault", 250 * time.Millisecond, 100},
-			{"ping 10.0.2.2", 850 * time.Millisecond, 95},
-			{"run /scripts/demo.gs", 280 * time.Millisecond, 120},
+			{"cores", 260 * time.Millisecond, 90},
+			{`/bin/ush -c "uls /bin | uwc -l"`, 420 * time.Millisecond, 95},
+			{"ucat /README.txt | ugrep GoFS", 360 * time.Millisecond, 95},
+			{"exec /bin/hello", 280 * time.Millisecond, 85},
+			{"exec /bin/fault", 280 * time.Millisecond, 95},
+			{"run /scripts/demo.gs", 320 * time.Millisecond, 115},
 		}
 		for _, item := range cmds {
-			typeShell(item.cmd, 25*time.Millisecond)
+			typeShell(item.cmd, 20*time.Millisecond)
 			capture(16)
 			time.Sleep(item.wait)
 			capture(item.pause)
@@ -410,8 +471,8 @@ func main() {
 
 	case "snake":
 		fmt.Println("[demo-gif] Recording Snake with live framebuffer autopilot...")
-		_ = qmp.sendKey("2")
-		time.Sleep(180 * time.Millisecond)
+		_ = qmp.sendKeys("alt", "2")
+		time.Sleep(200 * time.Millisecond)
 		curDir := "d"
 		for step := 0; step < 52; step++ {
 			f := capture(11)
@@ -474,8 +535,8 @@ func main() {
 
 	case "life":
 		fmt.Println("[demo-gif] Recording Conway's Game of Life (Gosper Glider Gun + Randomize)...")
-		_ = qmp.sendKey("3")
-		time.Sleep(160 * time.Millisecond)
+		_ = qmp.sendKeys("alt", "3")
+		time.Sleep(200 * time.Millisecond)
 		for i := 0; i < 28; i++ {
 			capture(11)
 			time.Sleep(130 * time.Millisecond)
@@ -487,74 +548,87 @@ func main() {
 			time.Sleep(130 * time.Millisecond)
 		}
 
-	default: // "all"
-		fmt.Println("[demo-gif] Recording full tour (Overview, Terminal, Snake, Life, Files)...")
-		for i := 0; i < 4; i++ {
-			capture(18)
-			time.Sleep(160 * time.Millisecond)
-		}
-		sendShell("spawn worker")
-		sendShell("mkdir /notes")
-		for i := 0; i < 5; i++ {
-			capture(18)
-			time.Sleep(170 * time.Millisecond)
-		}
+	default: // "all" — GoOS v2.0.0 compositing WM & feature tour
+		fmt.Println("[demo-gif] Recording GoOS v2.0.0 full desktop tour...")
 
-		_ = qmp.sendKey("5")
-		time.Sleep(180 * time.Millisecond)
-		capture(35)
-		sendShell("cores bench")
+		// 1. Booted compositing WM desktop (System & Net Monitor + File Manager + Terminal + taskbar + mouse pointer)
+		_ = qmp.movePointer(440, 295)
+		time.Sleep(120 * time.Millisecond)
+		capture(90)
+
+		// 2. Run flagship GoOS v2.0.0 commands in the live GUI Terminal
+		sendShell("cores")
+		time.Sleep(320 * time.Millisecond)
+		capture(110)
+
+		sendShell(`/bin/ush -c "uls /bin | uwc -l"`)
+		time.Sleep(480 * time.Millisecond)
+		capture(110)
+
+		sendShell("ucat /README.txt | ugrep GoFS")
+		time.Sleep(420 * time.Millisecond)
+		capture(125)
+
+		// 3. Click 7:Web on the bottom taskbar with the live VirtIO tablet pointer,
+		//    then click the 127.0.0.1/ bookmark to fetch & render GoOS's live HTTP page over loopback!
+		_ = qmp.movePointer(564, 583)
+		time.Sleep(120 * time.Millisecond)
+		capture(28)
+		_ = qmp.clickPointer(564, 583) // 7:Web taskbar button
+		time.Sleep(260 * time.Millisecond)
+		capture(75)
+
+		_ = qmp.movePointer(636, 84) // "127.0.0.1/" quick bookmark in Web Browser
+		time.Sleep(120 * time.Millisecond)
+		capture(25)
+		_ = qmp.clickPointer(636, 84)
+		time.Sleep(950 * time.Millisecond)
+		capture(150)
+
+		// 4. Click 4:Files on the taskbar to preview /README.txt, then press 'e'
+		//    to launch GUI Text Editor (6:Edit) tiled cleanly beside 7:Web!
+		_ = qmp.clickPointer(327, 583) // 4:Files taskbar button
 		time.Sleep(240 * time.Millisecond)
-		capture(60)
-		sendShell("exec /bin/hello")
-		time.Sleep(260 * time.Millisecond)
-		capture(60)
-		sendShell("exec /bin/fault")
-		time.Sleep(260 * time.Millisecond)
-		capture(65)
-		sendShell("run /scripts/demo.gs")
-		time.Sleep(260 * time.Millisecond)
-		capture(80)
+		capture(75)
 
-		_ = qmp.sendKey("esc")
-		time.Sleep(150 * time.Millisecond)
+		_ = qmp.sendKey("e") // Open previewed /README.txt in 6:Edit
+		time.Sleep(260 * time.Millisecond)
+		_ = qmp.movePointer(220, 140)
+		time.Sleep(100 * time.Millisecond)
+		capture(145)
 
-		_ = qmp.sendKey("2")
-		time.Sleep(160 * time.Millisecond)
-		snakeMoves := []string{"", "", "s", "", "", "d", "", "", "w", "", "", "a", "", "", "s", "", "", "d"}
+		// 5. Brief cameo of Snake (2:Snake) in its floating window
+		_ = qmp.clickPointer(169, 583) // 2:Snake taskbar button
+		time.Sleep(220 * time.Millisecond)
+		snakeMoves := []string{"", "s", "", "d", "", "w", "", "a", "", "d"}
 		for _, mv := range snakeMoves {
 			if mv != "" {
 				_ = qmp.sendKey(mv)
 			}
-			time.Sleep(140 * time.Millisecond)
-			capture(14)
+			time.Sleep(145 * time.Millisecond)
+			capture(15)
 		}
 
-		_ = qmp.sendKey("3")
-		time.Sleep(150 * time.Millisecond)
-		for i := 0; i < 8; i++ {
-			capture(14)
-			time.Sleep(150 * time.Millisecond)
-		}
-		_ = qmp.sendKey("spc")
-		time.Sleep(150 * time.Millisecond)
+		// 6. Brief cameo of Conway's Game of Life (3:Life) in its floating window
+		_ = qmp.clickPointer(248, 583) // 3:Life taskbar button
+		time.Sleep(220 * time.Millisecond)
 		for i := 0; i < 6; i++ {
-			capture(14)
-			time.Sleep(150 * time.Millisecond)
+			capture(15)
+			time.Sleep(145 * time.Millisecond)
+		}
+		_ = qmp.sendKey("spc") // Randomize Life grid
+		time.Sleep(150 * time.Millisecond)
+		for i := 0; i < 5; i++ {
+			capture(15)
+			time.Sleep(145 * time.Millisecond)
 		}
 
-		_ = qmp.sendKey("4")
-		time.Sleep(160 * time.Millisecond)
-		capture(70)
-		_ = qmp.sendKey("spc")
-		time.Sleep(180 * time.Millisecond)
-		_ = qmp.sendKey("spc")
-		time.Sleep(180 * time.Millisecond)
-		capture(70)
-
-		_ = qmp.sendKey("1")
-		time.Sleep(180 * time.Millisecond)
-		capture(45)
+		// 7. Return smoothly to 7:Web + 6:Edit side-by-side hero view before looping
+		_ = qmp.sendKeys("alt", "7")
+		time.Sleep(200 * time.Millisecond)
+		_ = qmp.movePointer(396, 265)
+		time.Sleep(100 * time.Millisecond)
+		capture(110)
 	}
 
 	qmp.close()
