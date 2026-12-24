@@ -93,9 +93,10 @@ type task struct {
 	wakeTick  uint64
 	ticksRun  uint64
 	switches  uint64
-	exitCode  int64
-	killed    bool
-	isIdle    bool
+	exitCode    int64
+	killed      bool
+	isIdle      bool
+	userManaged bool // true for EL0 process tasks that own a TTBR0 table & teardown path
 }
 
 //export contextSwitch
@@ -139,7 +140,7 @@ func Init() {
 	initialized = true
 
 	// Slot 1: idle task runs WFI whenever no other task is runnable.
-	spawnLocked("idle", idleLoop, nil, 0, true)
+	spawnLocked("idle", idleLoop, nil, 0, 0, false, true)
 
 	timer.SetTickHook(onTimerTick)
 	trap.SetPostIRQHook(onPostIRQ)
@@ -160,7 +161,7 @@ func idleLoop() {
 func Spawn(name string, fn func()) uint32 {
 	state := psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&schedLock)
-	id := spawnLocked(name, fn, nil, 0, false)
+	id := spawnLocked(name, fn, nil, 0, 0, false, false)
 	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
 	return id
@@ -171,13 +172,24 @@ func Spawn(name string, fn func()) uint32 {
 func SpawnArg(name string, fn func(uintptr), arg uintptr) uint32 {
 	state := psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&schedLock)
-	id := spawnLocked(name, nil, fn, arg, false)
+	id := spawnLocked(name, nil, fn, arg, 0, false, false)
 	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
 	return id
 }
 
-func spawnLocked(name string, fn func(), fnArg func(uintptr), arg uintptr, isIdle bool) uint32 {
+// SpawnArgWithTTBR0 creates a new runnable user-managed task bound at birth to
+// a per-process EL0 L1 page table so Kill() always lets the task run its teardown.
+func SpawnArgWithTTBR0(name string, fn func(uintptr), arg uintptr, ttbr0 uint64) uint32 {
+	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
+	id := spawnLocked(name, nil, fn, arg, ttbr0, true, false)
+	mm.RawSpinUnlock(&schedLock)
+	psci.RestoreIRQs(state)
+	return id
+}
+
+func spawnLocked(name string, fn func(), fnArg func(uintptr), arg uintptr, ttbr0 uint64, userManaged bool, isIdle bool) uint32 {
 	reapDeadLocked()
 
 	slot := -1
@@ -201,14 +213,16 @@ func spawnLocked(name string, fn func(), fnArg func(uintptr), arg uintptr, isIdl
 	nextTID++
 
 	tasks[slot] = task{
-		id:        id,
-		name:      name,
-		state:     StateReady,
-		fn:        fn,
-		fnArg:     fnArg,
-		arg:       arg,
-		stackBase: stackBase,
-		isIdle:    isIdle,
+		id:          id,
+		name:        name,
+		state:       StateReady,
+		fn:          fn,
+		fnArg:       fnArg,
+		arg:         arg,
+		stackBase:   stackBase,
+		ttbr0:       ttbr0,
+		userManaged: userManaged,
+		isIdle:      isIdle,
 		ctx: Context{
 			SP: uint64(stackTop),
 			LR: uint64(uintptr(unsafe.Pointer(&taskTrampolineSym))),
@@ -419,9 +433,9 @@ func Kill(tid uint32) bool {
 		tasks[i].killed = true
 		tasks[i].exitCode = -9
 
-		if tasks[i].ttbr0 != 0 {
-			// User process task: wake it if sleeping/blocked so its EL0 trap/return path
-			// tears down its user address space cleanly without leaking pages.
+		if tasks[i].userManaged {
+			// User process task: keep runnable so its start/trap/teardown path
+			// frees its user page table and wakes WaitPID without leaking pages.
 			if tasks[i].state == StateSleeping || tasks[i].state == StateBlocked {
 				tasks[i].waitChan = 0
 				tasks[i].state = StateReady

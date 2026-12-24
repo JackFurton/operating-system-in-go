@@ -250,7 +250,7 @@ func MapPage4K(va, pa uintptr, flags uint64) bool {
 // MapPage4KIn maps a single 4 KiB virtual address va to physical address pa in
 // the given L1 page table root, with IRQ-safe SMP locking and dsb ishst barriers.
 func MapPage4KIn(rootL1, va, pa uintptr, flags uint64) bool {
-	if rootL1 == 0 {
+	if rootL1 == 0 || (uint64(va)>>39) != 0 {
 		return false
 	}
 	va &= ^(PageSize - 1)
@@ -324,7 +324,7 @@ func UnmapPage4K(va uintptr) {
 // UnmapPage4KIn clears a 4 KiB L3 page mapping in rootL1, flushes the TLB, and
 // returns the previously mapped physical page address (if any).
 func UnmapPage4KIn(rootL1, va uintptr) (uintptr, bool) {
-	if rootL1 == 0 {
+	if rootL1 == 0 || (uint64(va)>>39) != 0 {
 		return 0, false
 	}
 	l1Idx := (va >> 30) & 0x1FF
@@ -394,7 +394,7 @@ func Translate(va uintptr) (uintptr, bool) {
 
 // TranslateIn walks the specified L1 page table in software to resolve va -> (pa, attrs).
 func TranslateIn(rootL1, va uintptr) (uintptr, uint64, bool) {
-	if rootL1 == 0 {
+	if rootL1 == 0 || (uint64(va)>>39) != 0 {
 		return 0, 0, false
 	}
 	l1Idx := (va >> 30) & 0x1FF

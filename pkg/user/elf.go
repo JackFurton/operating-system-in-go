@@ -183,7 +183,7 @@ func SpawnELF(name string, elfData []byte, args []string) (int, error) {
 	p.brkCur = brkBase
 	p.brkMax = stackGuard
 
-	tid := sched.SpawnArg(name, runProcEntry, uintptr(slot))
+	tid := sched.SpawnArgWithTTBR0(name, runProcEntry, uintptr(slot), uint64(rootL1))
 	if tid == 0 {
 		procs[slot] = userProc{}
 		procLock.Unlock()
@@ -241,8 +241,12 @@ func runProcEntry(slot uintptr) {
 	argvVA := p.argvVA
 	procLock.Unlock()
 
-	sched.SetCurrentTTBR0(uint64(rootL1))
-	exitCode := enterUserMode(uint64(entry), uint64(userSP), argc, uint64(argvVA), &p.retCtx)
+	var exitCode int64
+	if sched.IsKilled() {
+		exitCode = -9
+	} else {
+		exitCode = enterUserMode(uint64(entry), uint64(userSP), argc, uint64(argvVA), &p.retCtx)
+	}
 	sched.SetCurrentTTBR0(0)
 
 	mm.DestroyUserPageTable(rootL1)

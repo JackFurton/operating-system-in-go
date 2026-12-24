@@ -192,9 +192,11 @@ func RunPrimeBench(limit uint64) (totalPrimes uint64, elapsedMs uint64, activeCo
 		return 0, 0, 0
 	}
 
+	state := psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&benchLock)
 	benchTotal = 0
 	mm.RawSpinUnlock(&benchLock)
+	psci.RestoreIRQs(state)
 
 	chunk := limit / uint64(activeCores)
 	var epoch uint32 = work[0].epoch + 1
@@ -224,9 +226,11 @@ func RunPrimeBench(limit uint64) (totalPrimes uint64, elapsedMs uint64, activeCo
 	cnt0 := countPrimesRange(2, hi0)
 	cores[0].LastPrimes = cnt0
 	cores[0].JobsDone++
+	state = psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&benchLock)
 	benchTotal += cnt0
 	mm.RawSpinUnlock(&benchLock)
+	psci.RestoreIRQs(state)
 
 	// Wait for all secondary cores to finish.
 	for idx := 1; idx < activeCores; idx++ {
