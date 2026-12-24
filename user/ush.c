@@ -208,6 +208,10 @@ static int tokenize(const char *line) {
         }
 
         /* Word token (supports mixed unquoted, 'single', "double" segments) */
+        if (wpos >= MAX_WORD_BUF - 1) {
+            dprintf(2, "ush: command line too long\n");
+            return -1;
+        }
         char *word_start = &g_word_pool[wpos];
         while (line[i] != '\0') {
             char c = line[i];
@@ -282,6 +286,10 @@ static int tokenize(const char *line) {
                 return -1;
             }
             g_word_pool[wpos++] = line[i++];
+        }
+        if (wpos >= MAX_WORD_BUF) {
+            dprintf(2, "ush: command line too long\n");
+            return -1;
         }
         g_word_pool[wpos++] = '\0';
         g_tokens[ntok].kind = TOK_WORD;

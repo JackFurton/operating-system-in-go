@@ -3,6 +3,7 @@ package user
 import (
 	"errors"
 	"io"
+	"unsafe"
 
 	"github.com/JackFurton/operating-system-in-go/pkg/kfmt"
 	"github.com/JackFurton/operating-system-in-go/pkg/ksync"
@@ -190,10 +191,23 @@ var errConsoleIntr = errors.New("console read interrupted by Ctrl-C")
 type consoleFile struct {
 	isInput  bool
 	lock     ksync.SpinLock
+	reading  bool
 	readyBuf [512]byte
 	readyPos int
 	readyLen int
 	lastCR   bool
+}
+
+func (c *consoleFile) waitKey() uintptr {
+	return uintptr(unsafe.Pointer(&c.reading))
+}
+
+func (c *consoleFile) releaseReader() {
+	c.lock.Lock()
+	c.reading = false
+	wk := c.waitKey()
+	c.lock.Unlock()
+	sched.WakeOne(wk)
 }
 
 func consolePutChar(b byte) {
@@ -212,8 +226,25 @@ func (c *consoleFile) Read(p []byte) (int, error) {
 		return 0, nil
 	}
 
-	// Drain any buffered remainder from the previous line without blocking.
+	// Serialize concurrent EL0 console readers across SMP cores so only one
+	// reader at a time touches uart.TryReadChar() / term.PopKey() / readyBuf.
+	// Never hold c.lock across blocking waits.
 	c.lock.Lock()
+	for c.reading {
+		if sched.IsKilled() {
+			c.lock.Unlock()
+			return 0, vfs.ErrClosed
+		}
+		c.lock.SleepOn(c.waitKey())
+		c.lock.Lock()
+	}
+	if sched.IsKilled() {
+		c.lock.Unlock()
+		return 0, vfs.ErrClosed
+	}
+	c.reading = true
+
+	// Drain any buffered remainder from the previous line without blocking.
 	if c.readyPos < c.readyLen {
 		n := copy(p, c.readyBuf[c.readyPos:c.readyLen])
 		c.readyPos += n
@@ -221,11 +252,16 @@ func (c *consoleFile) Read(p []byte) (int, error) {
 			c.readyPos = 0
 			c.readyLen = 0
 		}
+		c.reading = false
+		wk := c.waitKey()
 		c.lock.Unlock()
+		sched.WakeOne(wk)
 		return n, nil
 	}
 	lastCR := c.lastCR
 	c.lock.Unlock()
+
+	defer c.releaseReader()
 
 	// Canonical interactive line-reading loop (NEVER holds any SpinLock while yielding).
 	var line [512]byte
