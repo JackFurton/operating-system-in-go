@@ -29,6 +29,7 @@ cmd = [
     "-device", "virtio-net-device,netdev=net0",
     "-device", "ramfb",
     "-device", "virtio-keyboard-device",
+    "-device", "virtio-tablet-device",
     "-serial", "none",
     "-qmp", f"unix:{sock_path},server,nowait",
     "-kernel", kernel,

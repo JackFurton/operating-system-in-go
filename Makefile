@@ -35,7 +35,8 @@ QEMU_BASE_FLAGS := \
 
 QEMU_GUI_FLAGS := \
 	-device ramfb \
-	-device virtio-keyboard-device
+	-device virtio-keyboard-device \
+	-device virtio-tablet-device
 
 .PHONY: all build disk run run-gui screenshot demo-gif demo-gifs test clean
 

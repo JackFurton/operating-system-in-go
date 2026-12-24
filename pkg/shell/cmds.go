@@ -187,7 +187,7 @@ func (s *Shell) runExecutable(target string, args []string, io *cmdIO) int {
 	}
 	// Check ELF magic: 0x7F 'E' 'L' 'F'
 	if len(data) >= 4 && data[0] == 0x7F && data[1] == 'E' && data[2] == 'L' && data[3] == 'F' {
-		code, err := user.ExecELFArgs(target, data, args)
+		code, err := user.ExecELFIO(target, data, args, io.in, io.out, io.errOut)
 		if err != nil {
 			io.errPrintf("exec: %s: %s\n", target, err.Error())
 			return 1
@@ -1252,12 +1252,14 @@ func (s *Shell) cmdExec(args []string, io *cmdIO) int {
 		io.errPrintf("exec: %s: %s\n", target, err.Error())
 		return 1
 	}
-	code, err := user.ExecELFArgs(target, elfData, args)
+	code, err := user.ExecELFIO(target, elfData, args, io.in, io.out, io.errOut)
 	if err != nil {
 		io.errPrintf("exec: %s: %s\n", target, err.Error())
 		return 1
 	}
-	io.printf("[exec] %s exited with status %d\n", target, code)
+	if io.isTTY() {
+		io.printf("[exec] %s exited with status %d\n", target, code)
+	}
 	return int(code)
 }
 
@@ -1435,11 +1437,11 @@ func (s *Shell) cmdCores(args []string, io *cmdIO) int {
 	}
 	snap := smp.Snapshot()
 	if io.isTTY() {
-		io.printf("%s%-4s %-8s %-4s %-18s %-6s %-10s%s\n",
-			ansiBold, "CPU", "STATE", "MMU", "MIDR_EL1", "JOBS", "PRIMES", ansiReset)
+		io.printf("%s%-4s %-8s %-4s %-8s %-9s %-9s %-5s %-8s%s\n",
+			ansiBold, "CPU", "STATE", "MMU", "TICKS", "SWITCHES", "RUNS", "JOBS", "PRIMES", ansiReset)
 	} else {
-		io.printf("%-4s %-8s %-4s %-18s %-6s %-10s\n",
-			"CPU", "STATE", "MMU", "MIDR_EL1", "JOBS", "PRIMES")
+		io.printf("%-4s %-8s %-4s %-8s %-9s %-9s %-5s %-8s\n",
+			"CPU", "STATE", "MMU", "TICKS", "SWITCHES", "RUNS", "JOBS", "PRIMES")
 	}
 	for i := 0; i < smp.MaxCores; i++ {
 		st := "OFFLINE"
@@ -1450,8 +1452,8 @@ func (s *Shell) cmdCores(args []string, io *cmdIO) int {
 		if snap[i].MMUOn != 0 {
 			mmu = "on"
 		}
-		io.printf("%-4d %-8s %-4s %p %-6u %u\n",
-			i, st, mmu, snap[i].MIDR, snap[i].JobsDone, snap[i].LastPrimes)
+		io.printf("%-4d %-8s %-4s %-8u %-9u %-9u %-5u %u\n",
+			i, st, mmu, snap[i].Ticks, snap[i].Switches, snap[i].SchedRuns, snap[i].JobsDone, snap[i].LastPrimes)
 	}
 	return 0
 }

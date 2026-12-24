@@ -98,12 +98,19 @@ func (n *NetDevice) Transport() *Transport {
 	return n.trans
 }
 
-// Transport returns the underlying VirtIO MMIO transport for an InputDevice.
+// Transport returns the underlying VirtIO MMIO transport for an InputDevice
+// (keyboard transport if attached, otherwise pointer transport).
 func (d *InputDevice) Transport() *Transport {
 	if d == nil {
 		return nil
 	}
-	return d.trans
+	if d.kbd != nil {
+		return d.kbd.trans
+	}
+	if d.ptr != nil {
+		return d.ptr.trans
+	}
+	return nil
 }
 
 // ReadReg32 performs a volatile 32-bit MMIO read from this VirtIO device.

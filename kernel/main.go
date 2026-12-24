@@ -153,7 +153,10 @@ func main() {
 		desktop := gui.New(framebuf, kbd, osVersion)
 		desktop.RenderFrame()
 		hash, lit := framebuf.Checksum()
-		if hasKbd {
+		if hasKbd && kbd.HasPointer() {
+			kfmt.Printf("[gui]  ramfb %dx%d XRGB8888 + virtio-kbd (slot=%d) + virtio-tablet (slot=%d) | fbHash=%p lit=%d\n",
+				framebuf.Width, framebuf.Height, kbd.Slot(), kbd.PointerSlot(), hash, lit)
+		} else if hasKbd {
 			kfmt.Printf("[gui]  ramfb %dx%d XRGB8888 + virtio-kbd (slot=%d) | fbHash=%p lit=%d\n",
 				framebuf.Width, framebuf.Height, kbd.Slot(), hash, lit)
 		} else {

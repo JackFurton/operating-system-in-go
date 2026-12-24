@@ -2,7 +2,7 @@
 set -euo pipefail
 
 KERNEL="${1:-build/goos.elf}"
-TIMEOUT_SEC="${2:-30}"
+TIMEOUT_SEC="${2:-45}"
 
 if [[ ! -f "$KERNEL" ]]; then
   echo "ERROR: kernel ELF not found at $KERNEL"
@@ -78,6 +78,7 @@ cmd = [
     "-device", "virtio-net-device,netdev=net0",
     "-device", "ramfb",
     "-device", "virtio-keyboard-device",
+    "-device", "virtio-tablet-device",
     "-kernel", kernel,
 ]
 proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -107,12 +108,22 @@ if check_http:
             sys.exit(2)
 
 for ln in lines:
+    if ln.startswith("__RAW__:"):
+        raw = ln[len("__RAW__:"):].encode("latin-1").decode("unicode_escape").encode("latin-1")
+        proc.stdin.write(raw)
+        proc.stdin.flush()
+        time.sleep(0.30)
+        continue
     proc.stdin.write((ln + "\n").encode("ascii"))
     proc.stdin.flush()
     if ln.startswith("ping"):
         delay = 0.7
-    elif ln.startswith("curl") or ln.startswith("cores "):
-        delay = 0.4
+    elif ln.startswith("proctest"):
+        delay = 0.85
+    elif ln.startswith("curl") or ln.startswith("httpget") or ln.startswith("cores "):
+        delay = 0.45
+    elif ln.startswith("nano ") or ln.startswith("edit --tui"):
+        delay = 0.35
     else:
         delay = 0.18
     time.sleep(delay)
@@ -150,11 +161,12 @@ if proc.returncode != 0:
 PY
 }
 
-echo "[harness] === Session #1: Full GoOS Boot (Net+HTTP+DNS+Curl + EL0 + MMU + Sched + VirtIO + GoFS v2 + Shell + GUI) ==="
+echo "[harness] === Session #1: Full GoOS Boot (SMP + Net+HTTP+DNS+Curl + EL0 POSIX + GoScript v2 + TUI + GoFS v2 + Shell + WM) ==="
 LOG1="$TMPDIR_TEST/session1.log"
 run_session "$LOG1" "
 uname
 cores bench
+cat /proc/cpuinfo
 ifconfig
 ping 10.0.2.2
 nslookup 10.0.2.2
@@ -185,6 +197,44 @@ cp /notes/pipe.txt /notes/pipe_copy.txt && mv /notes/pipe_copy.txt /notes/pipe_m
 cat /notes/pipe_moved.txt | grep gamma
 curl http://10.0.2.2:__HOST_HTTP_PORT__/wave1 > /notes/curled.txt && cat /notes/curled.txt
 curl https://example.com
+uls /bin
+ucat /README.txt | uwc -l
+ucat /README.txt | uwc -l > /notes/uwc.txt && echo -n \"uwc_\"\"lines=\" && cat /notes/uwc.txt
+uls /bin | ugrep ucat
+sysinfo > /notes/sys.txt && cat /notes/sys.txt
+proctest
+echo \"proctest_rc=\$?\"
+httpget http://10.0.2.2:__HOST_HTTP_PORT__/wave1 > /notes/httpget.txt && echo -n \"httpget=\" && cat /notes/httpget.txt
+edit /scripts/wave2.gs
+fn fact(n)
+  if n <= 1
+    return 1
+  else
+    return n * fact(n - 1)
+  end
+end
+let s = \"GS2_\" + \"concat_\" + argv(1)
+let i = 0
+let acc = 0
+while i < 5
+  i = i + 1
+  if i == 3
+    acc = acc + 10
+  else
+    acc = acc + i
+  end
+end
+writefile(\"/notes/gs_io.txt\", s + \"_\" + str(fact(6)) + \"_\" + str(acc) + \"_argc\" + str(argc()))
+print \"SKIP_LINE\"
+print readfile(\"/notes/gs_io.txt\")
+:wq
+run /scripts/wave2.gs alpha | grep GS2_
+nano /notes/nano_ok.txt
+__RAW__:nano_tui_saved\x13\x18
+cat /notes/nano_ok.txt
+edit --tui /notes/nano_ok.txt
+__RAW__:\x18
+echo \"tui_\"\"smoke_ok\"
 demo
 poweroff
 " 1
@@ -194,6 +244,34 @@ grep -q "Welcome to GoOS" "$LOG1"
 grep -q "GoOS 1.0.0 aarch64 EL1" "$LOG1"
 grep -q "\[smp\]  4/4 Cortex-A53 cores online" "$LOG1"
 grep -q "\[smp\] Parallel primes < 100000 across 4 cores: count=9592" "$LOG1"
+grep -q "\[gui\].*virtio-tablet" "$LOG1"
+grep -q "CPU  STATE    MMU  TICKS    SWITCHES  SCHED_RUNS" "$LOG1"
+
+# Verify 4-core SMP telemetry in /proc/cpuinfo: cores 0..3 all ONLINE, MMU on, ticks>0, switches>0
+python3 - "$LOG1" <<'PY'
+import re, sys
+text = open(sys.argv[1], "r", errors="replace").read()
+m = re.search(r"CPU\s+STATE\s+MMU\s+TICKS\s+SWITCHES\s+SCHED_RUNS\s+JOBS\s+LAST_PRIMES\r?\n((?:.*\r?\n){4})", text)
+if not m:
+    print("[harness] ERROR: /proc/cpuinfo SMP telemetry table not found", file=sys.stderr)
+    sys.exit(5)
+rows = [ln.strip() for ln in m.group(1).splitlines() if ln.strip()]
+seen = set()
+for row in rows:
+    parts = row.split()
+    if len(parts) < 8:
+        continue
+    cid, state, mmu = int(parts[0]), parts[1], parts[2]
+    ticks, switches, runs = int(parts[3]), int(parts[4]), int(parts[5])
+    if state != "ONLINE" or mmu != "on" or ticks <= 0 or switches <= 0:
+        print(f"[harness] ERROR: Core {cid} unhealthy in /proc/cpuinfo: {row}", file=sys.stderr)
+        sys.exit(6)
+    seen.add(cid)
+if seen != {0, 1, 2, 3}:
+    print(f"[harness] ERROR: Expected cores 0..3 online in /proc/cpuinfo, got {sorted(seen)}", file=sys.stderr)
+    sys.exit(7)
+PY
+
 grep -q "\[net\]  virtio-net" "$LOG1"
 grep -q "64 bytes from 10.0.2.2: icmp_seq=1" "$LOG1"
 grep -q '\[host-http\] GET /api/status -> HTTP 200: {"os":"GoOS","version":"1.0.0"' "$LOG1"
@@ -226,6 +304,28 @@ fi
 grep -q $'^gamma\r$' "$LOG1"
 grep -q "GoOS-Wave1-Curl-OK" "$LOG1"
 grep -q "unsupported URL scheme" "$LOG1"
+
+# Wave 2 EL0 POSIX utilities & pipes assertions
+grep -q "FILE.*proctest" "$LOG1"
+grep -q "FILE.*ucat" "$LOG1"
+grep -q $'^uwc_lines=3\r$' "$LOG1"
+grep -q "=== GoOS EL0 System Information ===" "$LOG1"
+grep -q -- "--- SMP CPU Info (/proc/cpuinfo) ---" "$LOG1"
+grep -q "\[proctest\] ALL TESTS PASSED" "$LOG1"
+grep -q $'^proctest_rc=0\r$' "$LOG1"
+grep -q "httpget=GoOS-Wave1-Curl-OK" "$LOG1"
+
+# Wave 2 GoScript v2 assertions (fact(6)=720, while/if acc=1+2+10+4+5=22, argc=2)
+grep -q $'^GS2_concat_alpha_720_22_argc2\r$' "$LOG1"
+if grep -q $'^SKIP_LINE\r$' "$LOG1"; then
+  echo "[harness] ERROR: piped run | grep failed to filter SKIP_LINE!" >&2
+  exit 8
+fi
+
+# Wave 2 nano & edit --tui smoke assertions
+grep -q $'^nano_tui_saved\r$' "$LOG1"
+grep -q $'^tui_smoke_ok\r$' "$LOG1"
+
 grep -q "DEMO_OK" "$LOG1"
 
 echo "[harness] === Session #2: Reboot & verify GoFS v2 persistence ==="
@@ -235,6 +335,8 @@ cd /notes
 cat hello.txt
 cat pipe_moved.txt | wc -l
 cat curled.txt
+cat nano_ok.txt
+cat gs_io.txt
 run /scripts/custom.gs
 poweroff
 " 0
@@ -244,6 +346,8 @@ grep -q "GoFS mounted existing persistent volume" "$LOG2"
 grep -q "Hello from GoOS v1.0!" "$LOG2"
 grep -q $'^3\r$' "$LOG2"
 grep -q "GoOS-Wave1-Curl-OK" "$LOG2"
+grep -q $'^nano_tui_saved\r$' "$LOG2"
+grep -q "GS2_concat_alpha_720_22_argc2" "$LOG2"
 grep -q "custom = 42" "$LOG2"
 
-echo "[harness] SUCCESS: All GoOS v1.0.0 full-stack assertions passed!"
+echo "[harness] SUCCESS: All GoOS v1.0.0 Wave 2 full-stack assertions passed!"

@@ -106,7 +106,7 @@ func (p *FS) generate(name string) ([]byte, bool) {
 		return []byte(s), true
 	case "cpuinfo":
 		snap := smp.Snapshot()
-		s := "CPU  STATE    MMU  JOBS  LAST_PRIMES\n"
+		s := "CPU  STATE    MMU  TICKS    SWITCHES  SCHED_RUNS  JOBS  LAST_PRIMES\n"
 		for i := 0; i < smp.MaxCores; i++ {
 			st := "OFFLINE"
 			if snap[i].Online != 0 {
@@ -119,6 +119,9 @@ func (p *FS) generate(name string) ([]byte, bool) {
 			s += padRight(u64Str(uint64(i)), 5) +
 				padRight(st, 9) +
 				padRight(mmu, 5) +
+				padRight(u64Str(snap[i].Ticks), 9) +
+				padRight(u64Str(snap[i].Switches), 10) +
+				padRight(u64Str(snap[i].SchedRuns), 12) +
 				padRight(u64Str(snap[i].JobsDone), 6) +
 				u64Str(snap[i].LastPrimes) + "\n"
 		}
