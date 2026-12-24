@@ -74,11 +74,170 @@ func goosAllocProbe(size uintptr) unsafe.Pointer {
 	return runtimeAlloc(size, nil)
 }
 
+const (
+	// Dynamic Go heap expansion grows in contiguous 2 MiB (512-page) chunks from PMM.
+	goHeapChunkPages      = 512
+	goHeapChunkBytes      = uintptr(goHeapChunkPages) * mm.PageSize
+	// Always keep at least 16 MiB (4096 pages) free in PMM for EL0 processes, stacks, and caches.
+	goHeapPMMReservePages = 4096
+)
+
+var (
+	goAllocLock  uint32
+	goHeapUsed   uint64
+	goHeapCap    uint64
+	goHeapChunks uint64
+)
+
+// zeroAligned16 zeros [addr, addr+n) where n is a multiple of 16 bytes,
+// using direct word stores so goosSMPAlloc never invokes allocating helpers.
+func zeroAligned16(addr, n uintptr) {
+	if n == 0 {
+		return
+	}
+	words := n / 8
+	p := (*[1 << 28]uint64)(unsafe.Pointer(addr))
+	for i := uintptr(0); i < words; i++ {
+		p[i] = 0
+	}
+}
+
+// goosSMPAlloc is GoOS's SMP-safe, IRQ-safe, dynamically expandable replacement
+// for TinyGo's leaking-GC runtime.alloc.
+//
+// Fast path: acquires goAllocLock (IRQs masked), bumps runtime.heapptr inside
+// the active chunk (starting with the static 8 MiB _go_heap), releases the lock,
+// restores IRQs, and zeros [addr, addr+alignedSize) in parallel across cores.
+//
+// Expansion path: when the active chunk is full, releases goAllocLock and
+// requests a contiguous 2 MiB (512-page) chunk from PMM via
+// mm.AllocContiguousPagesReserve (guaranteeing >= 16 MiB PMM reserve headroom).
+// Uses a generation check so concurrent cores hitting a chunk boundary never
+// double-leak PMM chunks or trigger false OOMs.
+//
+// CRITICAL: This function MUST NEVER trigger any Go heap allocation.
+//
+//export goosSMPAlloc
+//go:noinline
+func goosSMPAlloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer {
+	_ = layout
+	if size > ^uintptr(0)-15 {
+		goosAllocOOM(size)
+		for {
+			psci.WFI()
+		}
+	}
+	aligned := (size + 15) &^ 15
+
+	for {
+		daif := psci.SaveAndDisableIRQs()
+		mm.RawSpinLock(&goAllocLock)
+
+		cur := runtimeHeapPtr
+		next := cur + aligned
+		if next >= cur && next <= runtimeHeapEnd {
+			runtimeHeapPtr = next
+			runtimeGCTotalAlloc += uint64(aligned)
+			runtimeGCMallocs++
+			smpAllocMeta[4]++
+			goHeapUsed += uint64(aligned)
+			mm.RawSpinUnlock(&goAllocLock)
+			psci.RestoreIRQs(daif)
+
+			zeroAligned16(cur, aligned)
+			return unsafe.Pointer(cur)
+		}
+
+		// Current chunk does not have enough room; capture generation and expand outside lock.
+		gen := goHeapChunks
+		mm.RawSpinUnlock(&goAllocLock)
+		psci.RestoreIRQs(daif)
+
+		needPages := int((aligned + mm.PageSize - 1) / mm.PageSize)
+		if needPages < goHeapChunkPages {
+			needPages = goHeapChunkPages
+		}
+		chunkBytes := uintptr(needPages) * mm.PageSize
+
+		chunkAddr, ok := mm.AllocContiguousPagesReserve(needPages, goHeapPMMReservePages)
+		if !ok {
+			// Another core may have expanded the heap while we checked PMM; retry if so.
+			daif = psci.SaveAndDisableIRQs()
+			mm.RawSpinLock(&goAllocLock)
+			expanded := goHeapChunks != gen
+			mm.RawSpinUnlock(&goAllocLock)
+			psci.RestoreIRQs(daif)
+			if expanded {
+				continue
+			}
+			goosAllocOOM(aligned)
+			for {
+				psci.WFI()
+			}
+		}
+
+		daif = psci.SaveAndDisableIRQs()
+		mm.RawSpinLock(&goAllocLock)
+
+		// If another core already installed a fresh chunk that fits our request,
+		// return our redundant PMM chunk cleanly and retry on the shared chunk.
+		if goHeapChunks != gen {
+			cur2 := runtimeHeapPtr
+			next2 := cur2 + aligned
+			if next2 >= cur2 && next2 <= runtimeHeapEnd {
+				mm.RawSpinUnlock(&goAllocLock)
+				psci.RestoreIRQs(daif)
+				mm.FreePages(chunkAddr, needPages)
+				continue
+			}
+		}
+
+		// Install the newly allocated PMM chunk. If this is a large allocation
+		// whose chunk leaves less free tail than the existing chunk, keep the
+		// existing chunk active and return chunkAddr as a dedicated chunk.
+		oldRem := uintptr(0)
+		if runtimeHeapEnd > runtimeHeapPtr {
+			oldRem = runtimeHeapEnd - runtimeHeapPtr
+		}
+		newRem := chunkBytes - aligned
+		if newRem >= oldRem {
+			runtimeHeapPtr = chunkAddr + aligned
+			runtimeHeapEnd = chunkAddr + chunkBytes
+		}
+
+		goHeapChunks++
+		goHeapCap += uint64(chunkBytes)
+		goHeapUsed += uint64(aligned)
+		runtimeGCTotalAlloc += uint64(aligned)
+		runtimeGCMallocs++
+		smpAllocMeta[4]++
+
+		mm.RawSpinUnlock(&goAllocLock)
+		psci.RestoreIRQs(daif)
+
+		// AllocContiguousPagesReserve already zeroed the entire PMM chunk.
+		return unsafe.Pointer(chunkAddr)
+	}
+}
+
 // initSMPAllocator redirects TinyGo's unsynchronized leaking-GC runtime.alloc
-// to smpRuntimeAlloc (IRQ-safe ARMv8 hardware spinlock around heapptr/stats,
-// parallel zeroing outside the lock). Must be called on Core 0 during boot
-// before secondary cores come online or IRQs are unmasked.
+// to goosSMPAlloc (IRQ-safe ARMv8 hardware spinlock around heapptr/stats,
+// parallel zeroing outside the lock, and dynamic 2 MiB PMM chunk expansion).
+// Must be called on Core 0 during boot before secondary cores come online or IRQs are unmasked.
 func initSMPAllocator() bool {
+	initStart := uintptr(unsafe.Pointer(&symGoHeapStart))
+	initEnd := uintptr(unsafe.Pointer(&symGoHeapEnd))
+	if runtimeHeapPtr < initStart {
+		runtimeHeapPtr = initStart
+	}
+	if runtimeHeapEnd == 0 || runtimeHeapEnd > initEnd {
+		runtimeHeapEnd = initEnd
+	}
+	goHeapUsed = uint64(runtimeHeapPtr - initStart)
+	goHeapCap = uint64(runtimeHeapEnd - initStart)
+	goHeapChunks = 1
+	mm.RegisterGoHeapStats(&goAllocLock, &goHeapUsed, &goHeapCap, &goHeapChunks)
+
 	smpAllocMeta[0] = uint64(uintptr(unsafe.Pointer(&runtimeHeapPtr)))
 	smpAllocMeta[1] = uint64(uintptr(unsafe.Pointer(&runtimeHeapEnd)))
 	smpAllocMeta[2] = uint64(uintptr(unsafe.Pointer(&runtimeGCTotalAlloc)))
@@ -107,7 +266,10 @@ func initSMPAllocator() bool {
 		return false
 	}
 
-	dst := uintptr(unsafe.Pointer(&symSMPRuntimeAlloc))
+	dst := mm.GoosSMPAllocAddr()
+	if dst == 0 {
+		dst = uintptr(unsafe.Pointer(&symSMPRuntimeAlloc))
+	}
 	delta := int64(dst) - int64(targetAlloc)
 	if (delta&3) != 0 || delta < -(1<<27) || delta >= (1<<27) {
 		return false

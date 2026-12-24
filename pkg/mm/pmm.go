@@ -83,64 +83,124 @@ func zeroMemory(addr uintptr, bytes uintptr) {
 
 // AllocPage allocates a single zeroed 4 KiB physical page frame.
 func AllocPage() (uintptr, bool) {
-	return AllocPages(1)
+	return allocContiguousPages(1, 0)
 }
 
 // AllocPages allocates n contiguous zeroed 4 KiB physical page frames.
 func AllocPages(n int) (uintptr, bool) {
-	if !pmmReady || n <= 0 {
+	return allocContiguousPages(n, 0)
+}
+
+// AllocContiguousPages allocates n contiguous zeroed 4 KiB physical page frames
+// using SMP-safe, IRQ-safe word-accelerated bitmap scanning.
+func AllocContiguousPages(n int) (uintptr, bool) {
+	return allocContiguousPages(n, 0)
+}
+
+// AllocContiguousPagesReserve atomically checks that at least minFreePages
+// remain free after satisfying the request, then allocates n contiguous zeroed
+// 4 KiB physical page frames. Used by the expandable Go runtime heap so PMM
+// always retains guaranteed headroom for EL0 processes, stacks, and caches.
+func AllocContiguousPagesReserve(n, minFreePages int) (uintptr, bool) {
+	if minFreePages < 0 {
+		minFreePages = 0
+	}
+	return allocContiguousPages(n, minFreePages)
+}
+
+func allocContiguousPages(n, minFreePages int) (uintptr, bool) {
+	if !pmmReady || n <= 0 || minFreePages < 0 {
 		return 0, false
 	}
 	need := uint64(n)
+	reserve := uint64(minFreePages)
 
 	state := psci.SaveAndDisableIRQs()
 	RawSpinLock(&pmmLock)
 
-	if need > pmmTotal-pmmUsed {
+	free := pmmTotal - pmmUsed
+	if need > free || free-need < reserve {
 		RawSpinUnlock(&pmmLock)
 		psci.RestoreIRQs(state)
 		return 0, false
 	}
 
-	// Search starting from pmmNextFit, wrapping around once.
-	for pass := 0; pass < 2; pass++ {
+	// Search starting from pmmNextFit, wrapping around once (including runs
+	// that straddle pmmNextFit).
+	passes := 1
+	if pmmNextFit > 0 {
+		passes = 2
+	}
+	for pass := 0; pass < passes; pass++ {
 		var startIdx, limit uint64
 		if pass == 0 {
 			startIdx = pmmNextFit
 			limit = pmmTotal
 		} else {
 			startIdx = 0
-			limit = pmmNextFit
+			limit = pmmNextFit + need - 1
+			if limit > pmmTotal {
+				limit = pmmTotal
+			}
 		}
 
+		idx := startIdx
 		runStart := startIdx
 		runLen := uint64(0)
-		for idx := startIdx; idx < limit; idx++ {
+		for idx < limit {
+			if idx&63 == 0 && idx+64 <= limit {
+				word := pmmBitmap[idx>>6]
+				if word == ^uint64(0) {
+					runLen = 0
+					idx += 64
+					runStart = idx
+					continue
+				}
+				if word == 0 {
+					if runLen == 0 {
+						runStart = idx
+					}
+					if runLen+64 >= need {
+						runLen = need
+						break
+					}
+					runLen += 64
+					idx += 64
+					continue
+				}
+			}
+
 			if bitmapTest(idx) {
 				runLen = 0
-				runStart = idx + 1
+				idx++
+				runStart = idx
 				continue
 			}
 			if runLen == 0 {
 				runStart = idx
 			}
 			runLen++
+			idx++
 			if runLen == need {
-				for j := uint64(0); j < need; j++ {
-					bitmapSet(runStart + j)
-				}
-				pmmUsed += need
-				pmmNextFit = runStart + need
-				if pmmNextFit >= pmmTotal {
-					pmmNextFit = 0
-				}
-				addr := pmmBase + uintptr(runStart)*PageSize
-				RawSpinUnlock(&pmmLock)
-				psci.RestoreIRQs(state)
-
-				zeroMemory(addr, uintptr(need)*PageSize)
-				return addr, true
+				break
 			}
+		}
+
+		if runLen == need {
+			for j := uint64(0); j < need; j++ {
+				bitmapSet(runStart + j)
+			}
+			pmmUsed += need
+			pmmNextFit = runStart + need
+			if pmmNextFit >= pmmTotal {
+				pmmNextFit = 0
+			}
+			addr := pmmBase + uintptr(runStart)*PageSize
+			RawSpinUnlock(&pmmLock)
+			psci.RestoreIRQs(state)
+
+			zeroMemory(addr, uintptr(need)*PageSize)
+			return addr, true
 		}
 	}
 

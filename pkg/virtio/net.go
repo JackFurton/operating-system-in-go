@@ -7,6 +7,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
+	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 )
 
 const (
@@ -28,6 +29,12 @@ type NetDevice struct {
 	txBusy  bool
 	rxCount uint64
 	txCount uint64
+
+	// Protected by trans.irqLock:
+	wakePending  bool
+	wakeSeq      uint64
+	rxWaitEnd    uint64
+	timerSpawned bool
 }
 
 // InitNet discovers and initializes the first VirtIO MMIO network device.
@@ -108,6 +115,182 @@ func (n *NetDevice) Stats() (rx, tx uint64) {
 	return rx, tx
 }
 
+// HasRX reports whether at least one received Ethernet frame is ready in the RX ring.
+func (n *NetDevice) HasRX() bool {
+	n.rxLock.Lock()
+	has := n.rxq.LastUsedIdx != n.rxq.UsedIdxVolatile()
+	n.rxLock.Unlock()
+	return has
+}
+
+// WakeRX immediately wakes any task blocked in WaitRX (for example, when an
+// in-kernel loopback packet is queued or a new TCP timer is armed).
+func (n *NetDevice) WakeRX() {
+	n.trans.irqLock.Lock()
+	n.wakePending = true
+	n.wakeSeq++
+	n.trans.irqLock.Unlock()
+	sched.WakeAll(n.trans.IRQWaitKey())
+}
+
+func (n *NetDevice) ensureTimer() bool {
+	n.trans.irqLock.Lock()
+	if n.timerSpawned {
+		n.trans.irqLock.Unlock()
+		return true
+	}
+	n.timerSpawned = true
+	n.trans.irqLock.Unlock()
+
+	if sched.Spawn("net-timer", n.rxTimerLoop) == 0 {
+		n.trans.irqLock.Lock()
+		n.timerSpawned = false
+		n.trans.irqLock.Unlock()
+		return false
+	}
+	return true
+}
+
+func (n *NetDevice) rxTimerLoop() {
+	for {
+		n.trans.irqLock.Lock()
+		end := n.rxWaitEnd
+		if end == 0 {
+			n.trans.irqLock.SleepOn(uintptr(unsafe.Pointer(&n.rxWaitEnd)))
+			continue
+		}
+		now := timer.UptimeMs()
+		if now >= end {
+			n.rxWaitEnd = 0
+			n.wakeSeq++
+			n.trans.irqLock.Unlock()
+			sched.WakeAll(n.trans.IRQWaitKey())
+			continue
+		}
+		rem := end - now
+		n.trans.irqLock.Unlock()
+		if rem > 25 {
+			rem = 25
+		}
+		sched.SleepMs(rem)
+	}
+}
+
+func (n *NetDevice) waitIRQWithTimeout(sinceSeq uint64, timeoutMs uint64) uint64 {
+	if !n.trans.irqEnabled {
+		sched.Yield()
+		return n.trans.IRQCount()
+	}
+	hasTimer := timeoutMs > 0 && n.ensureTimer()
+	deadline := timer.UptimeMs() + timeoutMs
+
+	for {
+		n.trans.irqLock.Lock()
+		if !n.trans.irqEnabled {
+			seq := n.trans.irqSeq
+			n.trans.irqLock.Unlock()
+			sched.Yield()
+			return seq
+		}
+		if n.trans.irqSeq != sinceSeq {
+			seq := n.trans.irqSeq
+			n.trans.irqLock.Unlock()
+			return seq
+		}
+		if timeoutMs > 0 && timer.UptimeMs() >= deadline {
+			seq := n.trans.irqSeq
+			n.trans.irqLock.Unlock()
+			return seq
+		}
+		if !hasTimer && timeoutMs > 0 {
+			n.trans.irqLock.Unlock()
+			sched.Yield()
+			return n.trans.IRQCount()
+		}
+		if hasTimer {
+			if n.rxWaitEnd == 0 || deadline < n.rxWaitEnd {
+				n.rxWaitEnd = deadline
+				sched.WakeOne(uintptr(unsafe.Pointer(&n.rxWaitEnd)))
+			}
+		}
+		n.trans.irqLock.SleepOn(n.trans.IRQWaitKey())
+	}
+}
+
+// WaitRX blocks the calling task on the VirtIO-net IRQ waitqueue until either:
+//   - an RX packet arrives in the VirtIO RX ring (returns true),
+//   - WakeRX() is called (e.g. loopback packet or new TCP timer; returns true), or
+//   - timeoutMs elapses when timeoutMs > 0 (returns false).
+//
+// If IRQ mode is not enabled on the transport, falls back to a short timer sleep.
+func (n *NetDevice) WaitRX(timeoutMs uint64) bool {
+	if n.HasRX() {
+		return true
+	}
+
+	n.trans.irqLock.Lock()
+	irqOn := n.trans.irqEnabled
+	if n.wakePending {
+		n.wakePending = false
+		n.trans.irqLock.Unlock()
+		return true
+	}
+	n.trans.irqLock.Unlock()
+
+	if !irqOn {
+		if timeoutMs == 0 || timeoutMs > 5 {
+			timeoutMs = 5
+		}
+		sched.SleepMs(timeoutMs)
+		return n.HasRX()
+	}
+
+	hasTimer := false
+	var deadline uint64
+	if timeoutMs > 0 {
+		hasTimer = n.ensureTimer()
+		if !hasTimer {
+			sleepFor := timeoutMs
+			if sleepFor > 5 {
+				sleepFor = 5
+			}
+			sched.SleepMs(sleepFor)
+			return n.HasRX()
+		}
+		deadline = timer.UptimeMs() + timeoutMs
+	}
+
+	for {
+		n.trans.irqLock.Lock()
+		if n.HasRX() {
+			n.wakePending = false
+			n.trans.irqLock.Unlock()
+			return true
+		}
+		if n.wakePending {
+			n.wakePending = false
+			n.trans.irqLock.Unlock()
+			return true
+		}
+		if !n.trans.irqEnabled {
+			n.trans.irqLock.Unlock()
+			sched.SleepMs(5)
+			return n.HasRX()
+		}
+		if timeoutMs > 0 {
+			if timer.UptimeMs() >= deadline {
+				n.trans.irqLock.Unlock()
+				return false
+			}
+			if n.rxWaitEnd == 0 || deadline < n.rxWaitEnd {
+				n.rxWaitEnd = deadline
+				sched.WakeOne(uintptr(unsafe.Pointer(&n.rxWaitEnd)))
+			}
+		}
+		n.trans.irqLock.SleepOn(n.trans.IRQWaitKey())
+	}
+}
+
 // SendPacket transmits a raw Ethernet frame (up to 1514 bytes).
 // Serializes full DMA submission and completion via txBusy so concurrent
 // callers (e.g. netd + shell/TCP clients) can never clobber descriptor 0 / txPage.
@@ -120,10 +303,10 @@ func (n *NetDevice) SendPacket(frame []byte) bool {
 		n.txLock.Lock()
 		if !n.txBusy {
 			n.txBusy = true
+			n.txLock.Unlock()
 			break
 		}
-		n.txLock.Unlock()
-		sched.Yield()
+		n.txLock.SleepOn(uintptr(unsafe.Pointer(&n.txBusy)))
 	}
 
 	txSlice := unsafe.Slice((*byte)(unsafe.Pointer(n.txPage)), netHdrSize+len(frame))
@@ -139,19 +322,36 @@ func (n *NetDevice) SendPacket(frame []byte) bool {
 		Next:  0,
 	}
 	expected := n.txq.LastUsedIdx + 1
+	seq := n.trans.IRQCount()
 	n.txq.PushAvail(0)
-	n.txLock.Unlock()
 
-	for n.txq.UsedIdxVolatile() != expected {
-		sched.Yield()
+	// Pre-check UsedIdxVolatile() before waiting so synchronous completions or
+	// immediate IRQs never sleep or miss wakeups.
+	if n.txq.UsedIdxVolatile() != expected {
+		if n.trans.irqEnabled {
+			deadline := timer.UptimeMs() + 250
+			for n.txq.UsedIdxVolatile() != expected {
+				seq = n.waitIRQWithTimeout(seq, 25)
+				if timer.UptimeMs() >= deadline {
+					break
+				}
+			}
+		} else {
+			for n.txq.UsedIdxVolatile() != expected {
+				sched.Yield()
+			}
+		}
 	}
 
 	n.txLock.Lock()
 	n.txq.LastUsedIdx = expected
-	n.trans.AckInterrupt()
+	if !n.trans.irqEnabled {
+		n.trans.AckInterrupt()
+	}
 	n.txCount++
 	n.txBusy = false
 	n.txLock.Unlock()
+	sched.WakeOne(uintptr(unsafe.Pointer(&n.txBusy)))
 	return true
 }
 
@@ -186,6 +386,8 @@ func (n *NetDevice) TryRecvPacket(dst []byte) (int, bool) {
 
 	// Re-post descriptor back to RX available ring.
 	q.PushAvail(descIdx)
-	n.trans.AckInterrupt()
+	if !n.trans.irqEnabled {
+		n.trans.AckInterrupt()
+	}
 	return copied, copied > 0
 }

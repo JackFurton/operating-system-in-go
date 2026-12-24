@@ -22,14 +22,17 @@ type heapBlock struct {
 
 const blockHeaderSize = unsafe.Sizeof(heapBlock{})
 
-// HeapStats reports kernel heap utilization.
+// HeapStats reports kernel heap and Go runtime heap utilization.
 type HeapStats struct {
-	TotalBytes  uint64
-	UsedBytes   uint64
-	FreeBytes   uint64
-	AllocCount  uint64
-	FreeCount   uint64
-	BlockCount  uint64
+	TotalBytes      uint64
+	UsedBytes       uint64
+	FreeBytes       uint64
+	AllocCount      uint64
+	FreeCount       uint64
+	BlockCount      uint64
+	GoHeapUsedBytes uint64
+	GoHeapCapBytes  uint64
+	GoHeapChunks    uint64
 }
 
 var (
@@ -167,5 +170,7 @@ func GetHeapStats() HeapStats {
 
 	RawSpinUnlock(&heapLock)
 	psci.RestoreIRQs(state)
+
+	st.GoHeapUsedBytes, st.GoHeapCapBytes, st.GoHeapChunks = GoHeapStats()
 	return st
 }

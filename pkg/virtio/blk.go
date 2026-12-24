@@ -89,8 +89,7 @@ func (b *BlockDevice) acquire() {
 			b.lock.Unlock()
 			return
 		}
-		b.lock.Unlock()
-		sched.Yield()
+		b.lock.SleepOn(uintptr(unsafe.Pointer(&b.inFlight)))
 	}
 }
 
@@ -98,6 +97,7 @@ func (b *BlockDevice) release() {
 	b.lock.Lock()
 	b.inFlight = false
 	b.lock.Unlock()
+	sched.WakeOne(uintptr(unsafe.Pointer(&b.inFlight)))
 }
 
 // ReadSector reads a single 512-byte sector at LBA into buf (len(buf) >= 512).
@@ -209,20 +209,21 @@ func (b *BlockDevice) doIO(reqType uint32, lba uint64, buf []byte, byteLen uint3
 		}
 	}
 
-	b.lock.Lock()
 	expectedUsed := q.LastUsedIdx + 1
+	seq := b.trans.IRQCount()
 	q.PushAvail(0)
-	b.lock.Unlock()
 
+	// Check UsedIdxVolatile() BEFORE sleeping so an IRQ arriving immediately
+	// after PushAvail (or synchronous QEMU completion) can never cause a missed wakeup.
 	for q.UsedIdxVolatile() != expectedUsed {
-		sched.Yield()
+		seq = b.trans.WaitIRQ(seq)
 	}
 
-	b.lock.Lock()
 	q.LastUsedIdx = expectedUsed
-	b.trans.AckInterrupt()
+	if !b.trans.irqEnabled {
+		b.trans.AckInterrupt()
+	}
 	psci.DSB()
-	b.lock.Unlock()
 
 	ok := statusReg.Get() == 0
 	if ok && reqType == blkReqIn && byteLen > 0 {

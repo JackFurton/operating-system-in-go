@@ -246,6 +246,19 @@ func (s *Stack) ActiveTCPConns() int {
 	return n
 }
 
+func (s *Stack) hasPendingTCPTimers() bool {
+	s.lock.Lock()
+	for i := range s.conns {
+		c := &s.conns[i]
+		if c.inUse && (c.rtxDeadline != 0 || c.timeWaitDeadline != 0) {
+			s.lock.Unlock()
+			return true
+		}
+	}
+	s.lock.Unlock()
+	return false
+}
+
 func (s *Stack) findConnLocked(remoteIP [4]byte, remotePort, localPort uint16) *TCPConn {
 	for i := range s.conns {
 		c := &s.conns[i]
@@ -315,7 +328,7 @@ func (s *Stack) sendTCPSegment(dstMAC [6]byte, dstIP [4]byte, srcPort, dstPort u
 	if len(data) > 0 {
 		copy(seg[hdrLen:], data)
 	}
-	csum := pseudoChecksum(LocalIP, dstIP, ipProtoTCP, seg)
+	csum := pseudoChecksum(srcIPFor(dstIP), dstIP, ipProtoTCP, seg)
 	putBE16(seg[16:18], csum)
 
 	ok := s.transmitIPv4LockedTX(dstMAC, dstIP, ipProtoTCP, segLen)
@@ -403,8 +416,12 @@ func (s *Stack) DialTCP(ip [4]byte, port uint16, timeoutMs uint64) (*TCPConn, er
 	s.lock.Unlock()
 
 	s.sendTCPSegment(dstMAC, ip, localPort, port, isn, 0, tcpFlagSYN, wnd, nil, tcpMSS)
+	if s.Dev != nil {
+		s.Dev.WakeRX()
+	}
 
 	deadline := now + timeoutMs
+	yields := 0
 	for {
 		s.lock.Lock()
 		st := c.state
@@ -427,7 +444,12 @@ func (s *Stack) DialTCP(ip [4]byte, port uint16, timeoutMs uint64) (*TCPConn, er
 			return nil, ErrTimeout
 		}
 		s.lock.Unlock()
-		sched.SleepMs(5)
+		if yields < 2 {
+			yields++
+			sched.Yield()
+		} else {
+			sched.SleepMs(5)
+		}
 	}
 }
 
@@ -445,6 +467,7 @@ func (c *TCPConn) Read(p []byte) (int, error) {
 	s.lock.Unlock()
 
 	deadline := timer.UptimeMs() + timeout
+	yields := 0
 	for {
 		s.lock.Lock()
 		if !c.inUse {
@@ -489,7 +512,12 @@ func (c *TCPConn) Read(p []byte) (int, error) {
 			return 0, ErrTimeout
 		}
 		s.lock.Unlock()
-		sched.SleepMs(5)
+		if yields < 2 {
+			yields++
+			sched.Yield()
+		} else {
+			sched.SleepMs(5)
+		}
 	}
 }
 
@@ -613,9 +641,11 @@ func (s *Stack) flushTCP(c *TCPConn) bool {
 			}
 			c.txSent += n
 			c.sndNxt = c.sndUna + uint32(c.txSent)
+			armedTimer := false
 			if c.rtxDeadline == 0 {
 				c.rtoMs = tcpInitRTOMs
 				c.rtxDeadline = timer.UptimeMs() + c.rtoMs
+				armedTimer = true
 			}
 			dstMAC := c.remoteMAC
 			dstIP := c.remoteIP
@@ -625,6 +655,9 @@ func (s *Stack) flushTCP(c *TCPConn) bool {
 			s.lock.Unlock()
 
 			s.sendTCPSegment(dstMAC, dstIP, srcPort, dstPort, seq, ack, flags, wnd, segBuf[:n], 0)
+			if armedTimer && s.Dev != nil {
+				s.Dev.WakeRX()
+			}
 			sentAny = true
 			continue
 		}
@@ -640,9 +673,11 @@ func (s *Stack) flushTCP(c *TCPConn) bool {
 			} else {
 				c.state = TCPLastAck
 			}
+			armedTimer := false
 			if c.rtxDeadline == 0 {
 				c.rtoMs = tcpInitRTOMs
 				c.rtxDeadline = timer.UptimeMs() + c.rtoMs
+				armedTimer = true
 			}
 			dstMAC := c.remoteMAC
 			dstIP := c.remoteIP
@@ -652,6 +687,9 @@ func (s *Stack) flushTCP(c *TCPConn) bool {
 			s.lock.Unlock()
 
 			s.sendTCPSegment(dstMAC, dstIP, srcPort, dstPort, seq, ack, tcpFlagFIN|tcpFlagACK, wnd, nil, 0)
+			if armedTimer && s.Dev != nil {
+				s.Dev.WakeRX()
+			}
 			return true
 		}
 

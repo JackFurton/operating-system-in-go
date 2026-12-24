@@ -5,6 +5,7 @@ import (
 
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
+	"github.com/JackFurton/operating-system-in-go/pkg/smp"
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 	"github.com/JackFurton/operating-system-in-go/pkg/vfs"
 )
@@ -39,21 +40,25 @@ func (s *Stack) HTTPGet(rawURL string) (statusCode int, body []byte, err error) 
 	defer conn.Close()
 	conn.SetReadTimeout(8000)
 
-	hostHdr := host
+	var reqStack [512]byte
+	reqBytes := reqStack[:0]
+	reqBytes = append(reqBytes, "GET "...)
+	reqBytes = append(reqBytes, path...)
+	reqBytes = append(reqBytes, " HTTP/1.1\r\nHost: "...)
+	reqBytes = append(reqBytes, host...)
 	if port != 80 {
-		hostHdr = host + ":" + u64Str(uint64(port))
+		reqBytes = append(reqBytes, ':')
+		reqBytes = appendU64(reqBytes, uint64(port))
 	}
-	req := "GET " + path + " HTTP/1.1\r\n" +
-		"Host: " + hostHdr + "\r\n" +
-		"User-Agent: GoOS/" + s.Version + "\r\n" +
-		"Accept: */*\r\n" +
-		"Connection: close\r\n\r\n"
+	reqBytes = append(reqBytes, "\r\nUser-Agent: GoOS/"...)
+	reqBytes = append(reqBytes, s.Version...)
+	reqBytes = append(reqBytes, "\r\nAccept: */*\r\nConnection: close\r\n\r\n"...)
 
-	if _, err := conn.Write([]byte(req)); err != nil {
+	if _, err := conn.Write(reqBytes); err != nil {
 		return 0, nil, err
 	}
 
-	var raw []byte
+	raw := make([]byte, 0, 4096)
 	var buf [1024]byte
 	hdrEnd := -1
 	contentLength := -1
@@ -422,12 +427,48 @@ func decodeChunked(data []byte) ([]byte, bool) {
 	return out, false
 }
 
+func eqFoldStr(s, target string) bool {
+	if len(s) != len(target) {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != target[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func appendU64(dst []byte, v uint64) []byte {
+	if v == 0 {
+		return append(dst, '0')
+	}
+	var buf [24]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return append(dst, buf[i:]...)
+}
+
+func appendIPv4(dst []byte, ip [4]byte) []byte {
+	var buf [16]byte
+	n := formatIPv4Into(buf[:], ip)
+	return append(dst, buf[:n]...)
+}
+
 // --- Built-in Segmented HTTP/1.0 Server (Port 80) ---
 
 func (s *Stack) buildHTTPResponse(req []byte) []byte {
 	// Parse "GET <path> HTTP/..."
 	path := "/"
-	if len(req) > 5 && string(req[0:4]) == "GET " {
+	if len(req) > 5 && req[0] == 'G' && req[1] == 'E' && req[2] == 'T' && req[3] == ' ' {
 		end := 4
 		for end < len(req) && req[end] != ' ' && req[end] != '\r' && req[end] != '\n' {
 			end++
@@ -436,22 +477,42 @@ func (s *Stack) buildHTTPResponse(req []byte) []byte {
 	}
 
 	contentType := "text/plain"
-	var body string
+	var body []byte
 
 	switch path {
 	case "/api/status":
 		contentType = "application/json"
 		pm := mm.Stats()
+		goUsed, goCap, goChunks := mm.GoHeapStats()
 		rxPkts, txPkts := s.Dev.Stats()
-		body = `{"os":"GoOS","version":"` + s.Version + `","arch":"aarch64","mmu":true,` +
-			`"uptime_ms":` + u64Str(timer.UptimeMs()) + `,` +
-			`"pmm_used_kib":` + u64Str(pm.UsedPages*4) + `,` +
-			`"pmm_total_kib":` + u64Str(pm.TotalPages*4) + `,` +
-			`"tasks":` + u64Str(uint64(len(sched.Tasks()))) + `,` +
-			`"http_requests":` + u64Str(s.HTTPRequests()) + `,` +
-			`"tcp_active":` + u64Str(uint64(s.ActiveTCPConns())) + `,` +
-			`"rx_pkts":` + u64Str(rxPkts) + `,` +
-			`"tx_pkts":` + u64Str(txPkts) + `}` + "\n"
+		body = make([]byte, 0, 512)
+		body = append(body, `{"os":"GoOS","version":"`...)
+		body = append(body, s.Version...)
+		body = append(body, `","arch":"aarch64","mmu":true,"uptime_ms":`...)
+		body = appendU64(body, timer.UptimeMs())
+		body = append(body, `,"pmm_used_kib":`...)
+		body = appendU64(body, pm.UsedPages*4)
+		body = append(body, `,"pmm_total_kib":`...)
+		body = appendU64(body, pm.TotalPages*4)
+		body = append(body, `,"go_heap_used_kib":`...)
+		body = appendU64(body, goUsed/1024)
+		body = append(body, `,"go_heap_cap_kib":`...)
+		body = appendU64(body, goCap/1024)
+		body = append(body, `,"go_heap_chunks":`...)
+		body = appendU64(body, goChunks)
+		body = append(body, `,"tasks":`...)
+		body = appendU64(body, uint64(len(sched.Tasks())))
+		body = append(body, `,"http_requests":`...)
+		body = appendU64(body, s.HTTPRequests())
+		body = append(body, `,"tcp_active":`...)
+		body = appendU64(body, uint64(s.ActiveTCPConns()))
+		body = append(body, `,"rx_pkts":`...)
+		body = appendU64(body, rxPkts)
+		body = append(body, `,"tx_pkts":`...)
+		body = appendU64(body, txPkts)
+		body = append(body, `,"lo_pkts":`...)
+		body = appendU64(body, s.LoopbackPackets())
+		body = append(body, "}\n"...)
 
 	case "/api/diagnostics":
 		contentType = "text/plain"
@@ -460,91 +521,210 @@ func (s *Stack) buildHTTPResponse(req []byte) []byte {
 	case "/", "/index.html":
 		contentType = "text/html"
 		pm := mm.Stats()
+		hp := mm.GetHeapStats()
 		rxPkts, txPkts := s.Dev.Stats()
+		loPkts := s.LoopbackPackets()
 		tasks := sched.Tasks()
-		body = "<!doctype html><html><head><title>GoOS " + s.Version + "</title></head>" +
-			"<body style=\"font-family:monospace;background:#111528;color:#cdd6f4;padding:24px;max-width:860px\">" +
-			"<h1 style=\"color:#74c7ec\">GoOS " + s.Version + " (AArch64 Bare-Metal)</h1>" +
-			"<p>Served directly from GoOS's pure-Go segmented TCP/IP stack over VirtIO-Net (MSS=1460, ARP/IPv4/ICMP/UDP/DNS/TCP).</p>" +
-			"<p>IP: " + FormatIPv4(LocalIP) + " | GW: " + FormatIPv4(GatewayIP) + " | DNS: " + FormatIPv4(DNSServerIP) +
-			" | RX: " + u64Str(rxPkts) + " | TX: " + u64Str(txPkts) + " | HTTP: " + u64Str(s.HTTPRequests()) + "</p>" +
-			"<p>Uptime: " + u64Str(timer.UptimeMs()) + " ms | RAM: " + u64Str(pm.UsedPages*4/1024) + "/" + u64Str(pm.TotalPages*4/1024) +
-			" MiB | Tasks: " + u64Str(uint64(len(tasks))) + "</p>" +
-			"<h2 style=\"color:#94e2d5\">Endpoints</h2><p>" +
-			"<a style=\"color:#94e2d5\" href=\"/api/status\">/api/status</a> | " +
-			"<a style=\"color:#94e2d5\" href=\"/api/diagnostics\">/api/diagnostics</a> | " +
-			"<a style=\"color:#94e2d5\" href=\"/proc/version\">/proc/version</a> | " +
-			"<a style=\"color:#94e2d5\" href=\"/proc/meminfo\">/proc/meminfo</a> | " +
-			"<a style=\"color:#94e2d5\" href=\"/proc/tasks\">/proc/tasks</a></p>" +
-			"<h2 style=\"color:#f9e2af\">Active Kernel Tasks</h2><pre style=\"background:#181825;padding:12px;border-radius:6px\">"
-		for _, t := range tasks {
-			body += "TID=" + u64Str(uint64(t.ID)) + "  " + t.Name + "  [" + t.State.String() + "]  ticks=" +
-				u64Str(t.TicksRun) + "  switches=" + u64Str(t.Switches) + "\n"
+		coresOnline := uint64(0)
+		snap := smp.Snapshot()
+		for i := 0; i < smp.MaxCores; i++ {
+			if snap[i].Online != 0 {
+				coresOnline++
+			}
 		}
-		body += "</pre></body></html>\n"
+		rootEntries := uint64(0)
+		if entries, err := vfs.List("/"); err == nil {
+			rootEntries = uint64(len(entries))
+		}
+
+		body = make([]byte, 0, 3072)
+		body = append(body, "<!doctype html><html><head><title>GoOS "...)
+		body = append(body, s.Version...)
+		body = append(body, "</title><style>body{font-family:ui-monospace,monospace;background:#111528;color:#cdd6f4;padding:24px;max-width:900px;margin:0 auto;line-height:1.5}h1{color:#74c7ec;border-bottom:1px solid #313244;padding-bottom:8px}h2{color:#94e2d5;margin-top:20px}a{color:#89b4fa;text-decoration:none}a:hover{text-decoration:underline}ul{padding-left:20px}li{margin:4px 0}pre{background:#181825;padding:12px;border-radius:6px;overflow-x:auto;border:1px solid #313244}</style></head><body><h1>GoOS "...)
+		body = append(body, s.Version...)
+		body = append(body, " (AArch64 Bare-Metal)</h1><p>Served directly from GoOS's 4-core SMP kernel over pure-Go segmented TCP/IP (VirtIO-Net IRQ + Loopback 127.0.0.1, MSS=1460, ARP/IPv4/ICMP/UDP/DNS/TCP/HTTP).</p><h2>System Telemetry</h2><ul><li>SMP: "...)
+		body = appendU64(body, coresOnline)
+		body = append(body, "/"...)
+		body = appendU64(body, uint64(smp.MaxCores))
+		body = append(body, " Cortex-A53 cores online | Uptime: "...)
+		body = appendU64(body, timer.UptimeMs())
+		body = append(body, " ms | Context Switches: "...)
+		body = appendU64(body, sched.TotalSwitches())
+		body = append(body, "</li><li>Memory: PMM "...)
+		body = appendU64(body, pm.UsedPages*4/1024)
+		body = append(body, "/"...)
+		body = appendU64(body, pm.TotalPages*4/1024)
+		body = append(body, " MiB | Go Heap "...)
+		body = appendU64(body, hp.GoHeapUsedBytes/1024)
+		body = append(body, "/"...)
+		body = appendU64(body, hp.GoHeapCapBytes/1024)
+		body = append(body, " KiB ("...)
+		body = appendU64(body, hp.GoHeapChunks)
+		body = append(body, " chunks) | Kernel Heap "...)
+		body = appendU64(body, hp.UsedBytes/1024)
+		body = append(body, "/"...)
+		body = appendU64(body, hp.TotalBytes/1024)
+		body = append(body, " KiB</li><li>Network: IP "...)
+		body = appendIPv4(body, LocalIP)
+		body = append(body, " (Loopback "...)
+		body = appendIPv4(body, LoopbackIP)
+		body = append(body, ") | GW "...)
+		body = appendIPv4(body, GatewayIP)
+		body = append(body, " | DNS "...)
+		body = appendIPv4(body, DNSServerIP)
+		body = append(body, " | RX="...)
+		body = appendU64(body, rxPkts)
+		body = append(body, " TX="...)
+		body = appendU64(body, txPkts)
+		body = append(body, " LO="...)
+		body = appendU64(body, loPkts)
+		body = append(body, " HTTP="...)
+		body = appendU64(body, s.HTTPRequests())
+		body = append(body, "</li><li>Storage &amp; Scheduler: GoFS v2 mounted at / ("...)
+		body = appendU64(body, rootEntries)
+		body = append(body, " root entries) | Active Tasks: "...)
+		body = appendU64(body, uint64(len(tasks)))
+		body = append(body, "</li></ul><h2>Explore GoOS</h2><ul><li><a href=\"/api/status\">/api/status</a> - Live JSON kernel, memory, and network telemetry</li><li><a href=\"/api/diagnostics\">/api/diagnostics</a> - Multi-segment TCP &amp; kernel diagnostics report</li><li><a href=\"/README.txt\">/README.txt</a> - Persistent GoFS v2 welcome documentation</li><li><a href=\"/proc/cpuinfo\">/proc/cpuinfo</a> - 4-core Cortex-A53 SMP per-CPU telemetry</li><li><a href=\"/proc/meminfo\">/proc/meminfo</a> - Physical page allocator &amp; heap stats</li><li><a href=\"/proc/tasks\">/proc/tasks</a> - Live preemptive task table</li><li><a href=\"/proc/version\">/proc/version</a> - Kernel version string</li></ul><h2>Active Kernel Tasks</h2><pre>"...)
+		for _, t := range tasks {
+			body = append(body, "TID="...)
+			body = appendU64(body, uint64(t.ID))
+			body = append(body, "  "...)
+			body = append(body, t.Name...)
+			body = append(body, "  ["...)
+			body = append(body, t.State.String()...)
+			body = append(body, "]  ticks="...)
+			body = appendU64(body, t.TicksRun)
+			body = append(body, "  switches="...)
+			body = appendU64(body, t.Switches)
+			body = append(body, '\n')
+		}
+		body = append(body, "</pre></body></html>\n"...)
 
 	default:
 		if data, err := vfs.ReadFile(path); err == nil {
-			body = string(data)
+			body = data
 		} else {
-			hdr := "HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n404 Not Found: " + path + "\n"
-			return []byte(hdr)
+			out := make([]byte, 0, 128+len(path))
+			out = append(out, "HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n404 Not Found: "...)
+			out = append(out, path...)
+			out = append(out, '\n')
+			return out
 		}
 	}
 
-	hdr := "HTTP/1.0 200 OK\r\nContent-Type: " + contentType + "\r\nContent-Length: " + u64Str(uint64(len(body))) + "\r\nConnection: close\r\n\r\n"
-	return []byte(hdr + body)
+	out := make([]byte, 0, 128+len(body))
+	out = append(out, "HTTP/1.0 200 OK\r\nContent-Type: "...)
+	out = append(out, contentType...)
+	out = append(out, "\r\nContent-Length: "...)
+	out = appendU64(out, uint64(len(body)))
+	out = append(out, "\r\nConnection: close\r\n\r\n"...)
+	out = append(out, body...)
+	return out
 }
 
-func (s *Stack) buildDiagnosticsReport() string {
+func (s *Stack) buildDiagnosticsReport() []byte {
 	pm := mm.Stats()
+	goUsed, goCap, goChunks := mm.GoHeapStats()
 	rxPkts, txPkts := s.Dev.Stats()
 	tasks := sched.Tasks()
 
-	out := "=== GoOS " + s.Version + " Network & Kernel Diagnostics ===\n"
-	out += "IPv4: " + FormatIPv4(LocalIP) + "  Gateway: " + FormatIPv4(GatewayIP) + "  DNS: " + FormatIPv4(DNSServerIP) + "\n"
-	out += "Uptime: " + u64Str(timer.UptimeMs()) + " ms  RX=" + u64Str(rxPkts) + "  TX=" + u64Str(txPkts) +
-		"  HTTP=" + u64Str(s.HTTPRequests()) + "\n"
-	out += "PMM: " + u64Str(pm.UsedPages*4) + " / " + u64Str(pm.TotalPages*4) + " KiB\n\n"
+	out := make([]byte, 0, 5120)
+	out = append(out, "=== GoOS "...)
+	out = append(out, s.Version...)
+	out = append(out, " Network & Kernel Diagnostics ===\nIPv4: "...)
+	out = appendIPv4(out, LocalIP)
+	out = append(out, "  Loopback: "...)
+	out = appendIPv4(out, LoopbackIP)
+	out = append(out, "  Gateway: "...)
+	out = appendIPv4(out, GatewayIP)
+	out = append(out, "  DNS: "...)
+	out = appendIPv4(out, DNSServerIP)
+	out = append(out, "\nUptime: "...)
+	out = appendU64(out, timer.UptimeMs())
+	out = append(out, " ms  RX="...)
+	out = appendU64(out, rxPkts)
+	out = append(out, "  TX="...)
+	out = appendU64(out, txPkts)
+	out = append(out, "  LO="...)
+	out = appendU64(out, s.LoopbackPackets())
+	out = append(out, "  HTTP="...)
+	out = appendU64(out, s.HTTPRequests())
+	out = append(out, "\nPMM: "...)
+	out = appendU64(out, pm.UsedPages*4)
+	out = append(out, " / "...)
+	out = appendU64(out, pm.TotalPages*4)
+	out = append(out, " KiB  GoHeap: "...)
+	out = appendU64(out, goUsed/1024)
+	out = append(out, " / "...)
+	out = appendU64(out, goCap/1024)
+	out = append(out, " KiB ("...)
+	out = appendU64(out, goChunks)
+	out = append(out, " chunks)\n\n--- Scheduled Tasks ---\n"...)
 
-	out += "--- Scheduled Tasks ---\n"
 	for _, t := range tasks {
-		out += "  TID " + u64Str(uint64(t.ID)) + "  " + t.Name + "  state=" + t.State.String() +
-			"  ticks=" + u64Str(t.TicksRun) + "  switches=" + u64Str(t.Switches) + "\n"
+		out = append(out, "  TID "...)
+		out = appendU64(out, uint64(t.ID))
+		out = append(out, "  "...)
+		out = append(out, t.Name...)
+		out = append(out, "  state="...)
+		out = append(out, t.State.String()...)
+		out = append(out, "  ticks="...)
+		out = appendU64(out, t.TicksRun)
+		out = append(out, "  switches="...)
+		out = appendU64(out, t.Switches)
+		out = append(out, '\n')
 	}
 
-	out += "\n--- TCP Connection Table ---\n"
+	out = append(out, "\n--- TCP Connection Table ---\n"...)
 	s.lock.Lock()
 	for i := range s.conns {
 		c := &s.conns[i]
 		if !c.inUse {
 			continue
 		}
-		out += "  slot=" + u64Str(uint64(i)) + "  " + FormatIPv4(LocalIP) + ":" + u64Str(uint64(c.localPort)) +
-			" <-> " + FormatIPv4(c.remoteIP) + ":" + u64Str(uint64(c.remotePort)) +
-			"  state=" + c.state.String() + "\n"
+		out = append(out, "  slot="...)
+		out = appendU64(out, uint64(i))
+		out = append(out, "  "...)
+		out = appendIPv4(out, srcIPFor(c.remoteIP))
+		out = append(out, ':')
+		out = appendU64(out, uint64(c.localPort))
+		out = append(out, " <-> "...)
+		out = appendIPv4(out, c.remoteIP)
+		out = append(out, ':')
+		out = appendU64(out, uint64(c.remotePort))
+		out = append(out, "  state="...)
+		out = append(out, c.state.String()...)
+		out = append(out, '\n')
 	}
-	out += "\n--- ARP Cache ---\n"
+	out = append(out, "\n--- ARP Cache ---\n"...)
 	for i := range s.arpTable {
 		a := &s.arpTable[i]
 		if !a.valid {
 			continue
 		}
-		out += "  " + FormatIPv4(a.ip) + "  last_used_ms=" + u64Str(a.lastUsed) + "\n"
+		out = append(out, "  "...)
+		out = appendIPv4(out, a.ip)
+		out = append(out, "  last_used_ms="...)
+		out = appendU64(out, a.lastUsed)
+		out = append(out, '\n')
 	}
 	s.lock.Unlock()
 
 	// Include live /proc/meminfo & /proc/tasks and pad summary so diagnostics
 	// spans multiple TCP MSS (>1460 B) segments cleanly.
 	if mi, err := vfs.ReadFile("/proc/meminfo"); err == nil {
-		out += "\n--- /proc/meminfo ---\n" + string(mi)
+		out = append(out, "\n--- /proc/meminfo ---\n"...)
+		out = append(out, mi...)
 	}
 	if pt, err := vfs.ReadFile("/proc/tasks"); err == nil {
-		out += "\n--- /proc/tasks ---\n" + string(pt)
+		out = append(out, "\n--- /proc/tasks ---\n"...)
+		out = append(out, pt...)
 	}
-	out += "\n--- Segmented TCP Transfer Check ---\n"
+	out = append(out, "\n--- Segmented TCP Transfer Check ---\n"...)
 	for i := 0; i < 32; i++ {
-		out += "segment-line-" + u64Str(uint64(i)) + ": GoOS bare-metal RFC-793 TCP MSS=1460 streaming verification payload.\n"
+		out = append(out, "segment-line-"...)
+		out = appendU64(out, uint64(i))
+		out = append(out, ": GoOS bare-metal RFC-793 TCP MSS=1460 streaming verification payload.\n"...)
 	}
 	return out
 }

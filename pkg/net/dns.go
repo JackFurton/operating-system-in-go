@@ -34,6 +34,9 @@ func (s *Stack) ResolveDNS(hostname string) ([4]byte, error) {
 	if ip, ok := ParseIPv4(hostname); ok {
 		return ip, nil
 	}
+	if eqFoldStr(hostname, "localhost") {
+		return LoopbackIP, nil
+	}
 
 	var query [512]byte
 	s.lock.Lock()

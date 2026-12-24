@@ -35,7 +35,7 @@ func (s *Stack) sendUDP(dstMAC [6]byte, dstIP [4]byte, srcPort, dstPort uint16, 
 	udp[7] = 0
 	copy(udp[8:], payload)
 
-	csum := pseudoChecksum(LocalIP, dstIP, ipProtoUDP, udp)
+	csum := pseudoChecksum(srcIPFor(dstIP), dstIP, ipProtoUDP, udp)
 	if csum == 0 {
 		csum = 0xFFFF // RFC 768: 0 means no checksum; transmit all-ones instead
 	}
@@ -46,7 +46,7 @@ func (s *Stack) sendUDP(dstMAC [6]byte, dstIP [4]byte, srcPort, dstPort uint16, 
 	return ok
 }
 
-func (s *Stack) handleUDP(srcMAC [6]byte, srcIP [4]byte, udp []byte) {
+func (s *Stack) handleUDP(srcMAC [6]byte, srcIP, dstIP [4]byte, udp []byte) {
 	_ = srcMAC
 	if len(udp) < 8 {
 		return
@@ -59,7 +59,7 @@ func (s *Stack) handleUDP(srcMAC [6]byte, srcIP [4]byte, udp []byte) {
 	}
 	rxCsum := getBE16(udp[6:8])
 	if rxCsum != 0 {
-		if pseudoChecksum(srcIP, LocalIP, ipProtoUDP, udp[:udpLen]) != 0 {
+		if pseudoChecksum(srcIP, dstIP, ipProtoUDP, udp[:udpLen]) != 0 {
 			return
 		}
 	}
