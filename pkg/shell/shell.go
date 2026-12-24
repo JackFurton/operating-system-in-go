@@ -7,7 +7,6 @@ package shell
 import (
 	"github.com/JackFurton/operating-system-in-go/pkg/kfmt"
 	"github.com/JackFurton/operating-system-in-go/pkg/ksync"
-	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
 	"github.com/JackFurton/operating-system-in-go/pkg/term"
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
@@ -48,7 +47,8 @@ type Shell struct {
 	envCount    int
 	lastStatus  int
 
-	// Non-destructive type-ahead buffer + Ctrl-C interrupt flag.
+	// Non-destructive type-ahead buffer + Ctrl-C interrupt flag (SMP + IRQ safe).
+	keyLock     ksync.SpinLock
 	keyQ        [keyQueueLen]byte
 	keyQHead    int
 	keyQTail    int
@@ -154,14 +154,14 @@ func (s *Shell) pushKeyLocked(c byte) {
 }
 
 func (s *Shell) popQueuedKey() (byte, bool) {
-	state := psci.SaveAndDisableIRQs()
+	s.keyLock.Lock()
 	if s.keyQHead == s.keyQTail {
-		psci.RestoreIRQs(state)
+		s.keyLock.Unlock()
 		return 0, false
 	}
 	c := s.keyQ[s.keyQTail]
 	s.keyQTail = (s.keyQTail + 1) % keyQueueLen
-	psci.RestoreIRQs(state)
+	s.keyLock.Unlock()
 	return c, true
 }
 
@@ -202,18 +202,25 @@ func (s *Shell) tryReadKeyTimeout(ms uint64) (byte, bool) {
 }
 
 func (s *Shell) clearInterrupt() {
-	state := psci.SaveAndDisableIRQs()
+	s.keyLock.Lock()
 	s.interrupted = false
-	psci.RestoreIRQs(state)
+	s.keyLock.Unlock()
+}
+
+func (s *Shell) isInterrupted() bool {
+	s.keyLock.Lock()
+	v := s.interrupted
+	s.keyLock.Unlock()
+	return v
 }
 
 // checkCtrlC polls UART and GUI keyboard non-blockingly for Ctrl-C (0x03).
 // Any non-Ctrl-C bytes are preserved in the shell's type-ahead queue so
 // pipelined input or rapid typing is never dropped.
 func (s *Shell) checkCtrlC() bool {
-	state := psci.SaveAndDisableIRQs()
+	s.keyLock.Lock()
 	if s.interrupted {
-		psci.RestoreIRQs(state)
+		s.keyLock.Unlock()
 		return true
 	}
 	for {
@@ -229,12 +236,12 @@ func (s *Shell) checkCtrlC() bool {
 			// Drop any queued bytes preceding the interrupt, keep future bytes clean.
 			s.keyQHead = 0
 			s.keyQTail = 0
-			psci.RestoreIRQs(state)
+			s.keyLock.Unlock()
 			return true
 		}
 		s.pushKeyLocked(c)
 	}
-	psci.RestoreIRQs(state)
+	s.keyLock.Unlock()
 	return false
 }
 
@@ -575,7 +582,7 @@ func (s *Shell) Execute(line string) {
 		return
 	}
 	for _, item := range chains {
-		if s.interrupted {
+		if s.isInterrupted() {
 			break
 		}
 		if item.cond == "&&" && s.lastStatus != 0 {
@@ -588,7 +595,7 @@ func (s *Shell) Execute(line string) {
 			return
 		}
 		for _, pl := range pipelines {
-			if s.interrupted {
+			if s.isInterrupted() {
 				break
 			}
 			s.lastStatus = s.execPipeline(pl.cmds)

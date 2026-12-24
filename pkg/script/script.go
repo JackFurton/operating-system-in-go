@@ -31,6 +31,7 @@ const (
 	maxCallDepth    = 32
 	maxEvalDepth    = 48
 	maxIfBranches   = 16
+	maxStrLen       = 32768
 	maxStepsNoInt   = 200000
 )
 
@@ -321,6 +322,7 @@ func (e *Engine) EvalValue(expr string) (Value, error) {
 	p.src = expr
 	p.pos = 0
 	p.skipEval = false
+	p.nestDepth = 0
 
 	val, err := p.parseOr()
 	if err == nil {
@@ -788,11 +790,11 @@ func (e *Engine) callFunction(name string, args *[maxParams]Value, nArgs int) (V
 		if n <= 0 {
 			return StrVal(""), nil
 		}
-		end := start + n
-		if end > int64(len(s)) {
-			end = int64(len(s))
+		rem := int64(len(s)) - start
+		if n > rem {
+			n = rem
 		}
-		return StrVal(s[start:end]), nil
+		return StrVal(s[start : start+n]), nil
 
 	case "str":
 		if nArgs != 1 {
@@ -931,10 +933,11 @@ func (e *Engine) callFunction(name string, args *[maxParams]Value, nArgs int) (V
 // --- Recursive-Descent Expression Parser ---
 
 type exprParser struct {
-	e        *Engine
-	src      string
-	pos      int
-	skipEval bool
+	e         *Engine
+	src       string
+	pos       int
+	skipEval  bool
+	nestDepth int
 }
 
 func (p *exprParser) skipWS() {
@@ -1125,7 +1128,12 @@ func (p *exprParser) parseAddSub() (Value, error) {
 		}
 		if op == '+' {
 			if left.Kind == ValStr || right.Kind == ValStr {
-				left = StrVal(left.String() + right.String())
+				ls := left.String()
+				rs := right.String()
+				if len(ls)+len(rs) > maxStrLen {
+					return Value{}, errors.New("string length limit exceeded")
+				}
+				left = StrVal(ls + rs)
 			} else {
 				left = IntVal(left.Int + right.Int)
 			}
@@ -1187,8 +1195,13 @@ func (p *exprParser) parseUnary() (Value, error) {
 	if p.pos < len(p.src) {
 		switch p.src[p.pos] {
 		case '!':
+			if p.nestDepth >= maxEvalDepth {
+				return Value{}, errors.New("expression nesting depth exceeded")
+			}
 			p.pos++
+			p.nestDepth++
 			v, err := p.parseUnary()
+			p.nestDepth--
 			if err != nil {
 				return Value{}, err
 			}
@@ -1197,8 +1210,13 @@ func (p *exprParser) parseUnary() (Value, error) {
 			}
 			return BoolVal(!v.Truthy()), nil
 		case '-':
+			if p.nestDepth >= maxEvalDepth {
+				return Value{}, errors.New("expression nesting depth exceeded")
+			}
 			p.pos++
+			p.nestDepth++
 			v, err := p.parseUnary()
+			p.nestDepth--
 			if err != nil {
 				return Value{}, err
 			}
@@ -1210,8 +1228,13 @@ func (p *exprParser) parseUnary() (Value, error) {
 			}
 			return IntVal(-v.Int), nil
 		case '+':
+			if p.nestDepth >= maxEvalDepth {
+				return Value{}, errors.New("expression nesting depth exceeded")
+			}
 			p.pos++
+			p.nestDepth++
 			v, err := p.parseUnary()
+			p.nestDepth--
 			if err != nil {
 				return Value{}, err
 			}
@@ -1235,8 +1258,13 @@ func (p *exprParser) parsePrimary() (Value, error) {
 	c := p.src[p.pos]
 
 	if c == '(' {
+		if p.nestDepth >= maxEvalDepth {
+			return Value{}, errors.New("expression nesting depth exceeded")
+		}
 		p.pos++
+		p.nestDepth++
 		v, err := p.parseOr()
+		p.nestDepth--
 		if err != nil {
 			return Value{}, err
 		}

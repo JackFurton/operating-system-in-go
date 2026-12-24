@@ -396,6 +396,10 @@ func (s *Shell) cmdCat(args []string, io *cmdIO) int {
 
 	status := 0
 	for _, a := range args {
+		if s.checkCtrlC() {
+			io.errPrintln("^C")
+			return 130
+		}
 		p := s.resolvePath(a)
 		f, err := vfs.Open(p, vfs.O_RDONLY)
 		if err != nil {
@@ -444,6 +448,10 @@ func (s *Shell) cmdTouch(args []string, io *cmdIO) int {
 	}
 	status := 0
 	for _, a := range args {
+		if s.checkCtrlC() {
+			io.errPrintln("^C")
+			return 130
+		}
 		p := s.resolvePath(a)
 		f, err := vfs.Open(p, vfs.O_WRONLY|vfs.O_CREATE)
 		if err != nil {
@@ -463,6 +471,10 @@ func (s *Shell) cmdMkdir(args []string, io *cmdIO) int {
 	}
 	status := 0
 	for _, a := range args {
+		if s.checkCtrlC() {
+			io.errPrintln("^C")
+			return 130
+		}
 		p := s.resolvePath(a)
 		if err := vfs.Mkdir(p); err != nil {
 			io.errPrintf("mkdir: %s: %s\n", p, err.Error())
@@ -481,6 +493,10 @@ func (s *Shell) cmdRM(args []string, io *cmdIO) int {
 	}
 	status := 0
 	for _, a := range args {
+		if s.checkCtrlC() {
+			io.errPrintln("^C")
+			return 130
+		}
 		p := s.resolvePath(a)
 		if err := vfs.Remove(p); err != nil {
 			io.errPrintf("rm: %s: %s\n", p, err.Error())
@@ -711,10 +727,15 @@ func (s *Shell) cmdGrep(args []string, io *cmdIO) int {
 	files := args[i+1:]
 
 	matchedAny := false
+	interrupted := false
 	grepFile := func(f vfs.File, label string) {
 		lineNum := 0
 		matchCount := 0
 		_ = streamLines(f, func(ln []byte) bool {
+			if s.checkCtrlC() {
+				interrupted = true
+				return false
+			}
 			lineNum++
 			ok := containsSubstrBytes(ln, pat, ignoreCase)
 			if invert {
@@ -734,9 +755,13 @@ func (s *Shell) cmdGrep(args []string, io *cmdIO) int {
 					io.writeBytes([]byte{'\n'})
 				}
 			}
-			return !io.broken && !s.checkCtrlC()
+			if s.checkCtrlC() {
+				interrupted = true
+				return false
+			}
+			return !io.broken
 		})
-		if countOnly {
+		if countOnly && !interrupted {
 			if label != "" {
 				io.printf("%s:%d\n", label, matchCount)
 			} else {
@@ -754,6 +779,10 @@ func (s *Shell) cmdGrep(args []string, io *cmdIO) int {
 	} else {
 		multi := len(files) > 1
 		for _, fn := range files {
+			if interrupted || s.checkCtrlC() {
+				interrupted = true
+				break
+			}
 			p := s.resolvePath(fn)
 			f, err := vfs.Open(p, vfs.O_RDONLY)
 			if err != nil {
@@ -767,6 +796,10 @@ func (s *Shell) cmdGrep(args []string, io *cmdIO) int {
 			grepFile(f, lbl)
 			_ = f.Close()
 		}
+	}
+	if interrupted {
+		io.errPrintln("^C")
+		return 130
 	}
 	if matchedAny {
 		return 0
@@ -800,10 +833,13 @@ func (s *Shell) cmdWC(args []string, io *cmdIO) int {
 		wantL, wantW, wantC = true, true, true
 	}
 
-	countFile := func(f vfs.File) (lines, words, bytes uint64) {
+	countFile := func(f vfs.File) (lines, words, bytes uint64, interrupted bool) {
 		var buf [1024]byte
 		inWord := false
 		for {
+			if s.checkCtrlC() {
+				return lines, words, bytes, true
+			}
 			n, err := f.Read(buf[:])
 			for i := 0; i < n; i++ {
 				b := buf[i]
@@ -822,7 +858,7 @@ func (s *Shell) cmdWC(args []string, io *cmdIO) int {
 				break
 			}
 		}
-		return lines, words, bytes
+		return lines, words, bytes, false
 	}
 
 	printCounts := func(l, w, c uint64, name string) {
@@ -854,7 +890,11 @@ func (s *Shell) cmdWC(args []string, io *cmdIO) int {
 			io.errPrintln("usage: wc [-lwc] [file...]")
 			return 1
 		}
-		l, w, c := countFile(io.in)
+		l, w, c, interrupted := countFile(io.in)
+		if interrupted {
+			io.errPrintln("^C")
+			return 130
+		}
 		printCounts(l, w, c, "")
 		return 0
 	}
@@ -862,6 +902,10 @@ func (s *Shell) cmdWC(args []string, io *cmdIO) int {
 	var totL, totW, totC uint64
 	status := 0
 	for _, fn := range files {
+		if s.checkCtrlC() {
+			io.errPrintln("^C")
+			return 130
+		}
 		p := s.resolvePath(fn)
 		f, err := vfs.Open(p, vfs.O_RDONLY)
 		if err != nil {
@@ -869,8 +913,12 @@ func (s *Shell) cmdWC(args []string, io *cmdIO) int {
 			status = 1
 			continue
 		}
-		l, w, c := countFile(f)
+		l, w, c, interrupted := countFile(f)
 		_ = f.Close()
+		if interrupted {
+			io.errPrintln("^C")
+			return 130
+		}
 		totL += l
 		totW += w
 		totC += c
@@ -1036,9 +1084,14 @@ func (s *Shell) cmdFind(args []string, io *cmdIO) int {
 		return 1
 	}
 
+	interrupted := false
 	var walk func(path string, depth int)
 	walk = func(path string, depth int) {
-		if depth > 16 || io.broken || s.checkCtrlC() {
+		if depth > 16 || io.broken || interrupted {
+			return
+		}
+		if s.checkCtrlC() {
+			interrupted = true
 			return
 		}
 		_, base := splitDirBase(path)
@@ -1050,6 +1103,10 @@ func (s *Shell) cmdFind(args []string, io *cmdIO) int {
 			return
 		}
 		for _, e := range entries {
+			if io.broken || interrupted || s.checkCtrlC() {
+				interrupted = true
+				return
+			}
 			child := "/" + e.Name
 			if path != "/" {
 				child = path + "/" + e.Name
@@ -1062,6 +1119,10 @@ func (s *Shell) cmdFind(args []string, io *cmdIO) int {
 		}
 	}
 	walk(root, 0)
+	if interrupted {
+		io.errPrintln("^C")
+		return 130
+	}
 	return 0
 }
 

@@ -511,7 +511,16 @@ func (e *nanoState) render(w *ansiBufWriter, promptText string) {
 					if end > ln.n {
 						end = ln.n
 					}
-					w.writeBytes(ln.buf[e.leftCol:end])
+					for c := e.leftCol; c < end; c++ {
+						b := ln.buf[c]
+						if b >= 0x20 && b < 0x7F {
+							w.writeByte(b)
+						} else if b == '\t' {
+							w.writeByte(' ')
+						} else {
+							w.writeByte('.')
+						}
+					}
 				}
 			} else {
 				w.writeStr("\x1b[2m~\x1b[0m")
@@ -649,17 +658,32 @@ func (s *Shell) readNanoKey() int {
 		return nkEnd
 	case '~':
 		if seqLen >= 1 {
-			switch seq[0] {
-			case '1', '7':
-				return nkHome
-			case '3':
-				return nkDel
-			case '4', '8':
-				return nkEnd
-			case '5':
-				return nkPgUp
-			case '6':
-				return nkPgDn
+			code := 0
+			valid := false
+			for i := 0; i < seqLen; i++ {
+				if seq[i] == ';' {
+					break
+				}
+				if seq[i] < '0' || seq[i] > '9' {
+					valid = false
+					break
+				}
+				code = code*10 + int(seq[i]-'0')
+				valid = true
+			}
+			if valid {
+				switch code {
+				case 1, 7:
+					return nkHome
+				case 3:
+					return nkDel
+				case 4, 8:
+					return nkEnd
+				case 5:
+					return nkPgUp
+				case 6:
+					return nkPgDn
+				}
 			}
 		}
 	}
