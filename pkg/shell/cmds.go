@@ -1103,7 +1103,10 @@ func (s *Shell) cmdFind(args []string, io *cmdIO) int {
 			return
 		}
 		for _, e := range entries {
-			if io.broken || interrupted || s.checkCtrlC() {
+			if io.broken || interrupted {
+				return
+			}
+			if s.checkCtrlC() {
 				interrupted = true
 				return
 			}
