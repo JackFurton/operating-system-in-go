@@ -1,6 +1,7 @@
 // Package shell implements GoOS's interactive command-line shell with line
 // editing, tab completion, ANSI colors, command history, pipelines, I/O
-// redirection, environment variables, PATH resolution, and Unix-style utilities.
+// redirection, environment variables, PATH resolution, Ctrl-C job interruption,
+// and Unix-style utilities.
 package shell
 
 import (
@@ -8,14 +9,16 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/ksync"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
 	"github.com/JackFurton/operating-system-in-go/pkg/term"
+	"github.com/JackFurton/operating-system-in-go/pkg/timer"
 	"github.com/JackFurton/operating-system-in-go/pkg/uart"
 	"github.com/JackFurton/operating-system-in-go/pkg/vfs"
 )
 
 const (
 	maxLineLen     = 256
-	maxHistorySize = 16
+	maxHistorySize = 32
 	maxEnvVars     = 32
+	keyQueueLen    = 128
 
 	ansiReset  = "\x1b[0m"
 	ansiBold   = "\x1b[1m"
@@ -43,6 +46,13 @@ type Shell struct {
 	env         [maxEnvVars]envEntry
 	envCount    int
 	lastStatus  int
+
+	// Non-destructive type-ahead buffer + Ctrl-C interrupt flag (SMP + IRQ safe).
+	keyLock     ksync.SpinLock
+	keyQ        [keyQueueLen]byte
+	keyQHead    int
+	keyQTail    int
+	interrupted bool
 }
 
 // New creates an interactive GoOS shell instance.
@@ -112,6 +122,7 @@ func (s *Shell) Run() {
 	kfmt.Println("")
 
 	for {
+		s.clearInterrupt()
 		s.printPrompt()
 		line := s.readLine()
 		if len(line) == 0 {
@@ -134,16 +145,122 @@ func (s *Shell) recordHistory(line string) {
 	s.histCount++
 }
 
-func readKey() byte {
+func (s *Shell) pushKeyLocked(c byte) {
+	next := (s.keyQHead + 1) % keyQueueLen
+	if next != s.keyQTail {
+		s.keyQ[s.keyQHead] = c
+		s.keyQHead = next
+	}
+}
+
+func (s *Shell) popQueuedKey() (byte, bool) {
+	s.keyLock.Lock()
+	if s.keyQHead == s.keyQTail {
+		s.keyLock.Unlock()
+		return 0, false
+	}
+	c := s.keyQ[s.keyQTail]
+	s.keyQTail = (s.keyQTail + 1) % keyQueueLen
+	s.keyLock.Unlock()
+	return c, true
+}
+
+func (s *Shell) tryReadKey() (byte, bool) {
+	if c, ok := s.popQueuedKey(); ok {
+		return c, true
+	}
+	if c, ok := uart.TryReadChar(); ok {
+		return c, true
+	}
+	if c, ok := term.PopKey(); ok {
+		return c, true
+	}
+	return 0, false
+}
+
+func (s *Shell) readKey() byte {
 	for {
-		if c, ok := uart.TryReadChar(); ok {
-			return c
-		}
-		if c, ok := term.PopKey(); ok {
+		if c, ok := s.tryReadKey(); ok {
 			return c
 		}
 		sched.Yield()
 	}
+}
+
+func (s *Shell) tryReadKeyTimeout(ms uint64) (byte, bool) {
+	if c, ok := s.tryReadKey(); ok {
+		return c, true
+	}
+	deadline := timer.UptimeMs() + ms
+	for timer.UptimeMs() < deadline {
+		sched.Yield()
+		if c, ok := s.tryReadKey(); ok {
+			return c, true
+		}
+	}
+	return 0, false
+}
+
+func (s *Shell) clearInterrupt() {
+	s.keyLock.Lock()
+	s.interrupted = false
+	s.keyLock.Unlock()
+}
+
+func (s *Shell) isInterrupted() bool {
+	s.keyLock.Lock()
+	v := s.interrupted
+	s.keyLock.Unlock()
+	return v
+}
+
+// checkCtrlC polls UART and GUI keyboard non-blockingly for Ctrl-C (0x03).
+// Any non-Ctrl-C bytes are preserved in the shell's type-ahead queue so
+// pipelined input or rapid typing is never dropped.
+func (s *Shell) checkCtrlC() bool {
+	s.keyLock.Lock()
+	if s.interrupted {
+		s.keyLock.Unlock()
+		return true
+	}
+	for {
+		c, ok := uart.TryReadChar()
+		if !ok {
+			c, ok = term.PopKey()
+			if !ok {
+				break
+			}
+		}
+		if c == 0x03 {
+			s.interrupted = true
+			// Drop any queued bytes preceding the interrupt, keep future bytes clean.
+			s.keyQHead = 0
+			s.keyQTail = 0
+			s.keyLock.Unlock()
+			return true
+		}
+		s.pushKeyLocked(c)
+	}
+	s.keyLock.Unlock()
+	return false
+}
+
+// sleepInterruptible sleeps up to ms milliseconds in small increments,
+// returning true early if Ctrl-C was pressed.
+func (s *Shell) sleepInterruptible(ms uint64) bool {
+	rem := ms
+	for rem > 0 {
+		if s.checkCtrlC() {
+			return true
+		}
+		chunk := uint64(10)
+		if rem < chunk {
+			chunk = rem
+		}
+		sched.SleepMs(chunk)
+		rem -= chunk
+	}
+	return s.checkCtrlC()
 }
 
 // readLine provides full cursor-based line editing (Left/Right/Home/End/Delete,
@@ -223,7 +340,7 @@ func (s *Shell) readLine() string {
 	}
 
 	for {
-		c := readKey()
+		c := s.readKey()
 		switch c {
 		case '\r', '\n':
 			moveToEnd()
@@ -263,6 +380,7 @@ func (s *Shell) readLine() string {
 			return ""
 
 		case 0x0C: // Ctrl-L
+			term.ResetScroll()
 			kfmt.Print("\x1b[2J\x1b[H")
 			redrawFull()
 
@@ -284,11 +402,14 @@ func (s *Shell) readLine() string {
 			}
 
 		case 0x1B: // ANSI escape sequence
-			next1 := readKey()
-			if next1 != '[' {
+			next1, ok := s.tryReadKeyTimeout(25)
+			if !ok || next1 != '[' {
 				continue
 			}
-			next2 := readKey()
+			next2, ok := s.tryReadKeyTimeout(25)
+			if !ok {
+				continue
+			}
 			switch next2 {
 			case 'A': // Up arrow (history back)
 				minIdx := 0
@@ -324,8 +445,8 @@ func (s *Shell) readLine() string {
 			case 'F': // End
 				moveToEnd()
 			case '1', '3', '4': // Extended CSI (1~=Home, 3~=Delete, 4~=End)
-				tilde := readKey()
-				if tilde == '~' {
+				tilde, ok := s.tryReadKeyTimeout(25)
+				if ok && tilde == '~' {
 					switch next2 {
 					case '1':
 						moveLeft(pos)
@@ -453,6 +574,7 @@ func (s *Shell) completeAt(prefixLine string) (string, []string) {
 // Execute parses and executes a command line with chaining (;, &&), pipelines (|),
 // redirection (<, >, >>), quoting, and lazy environment variable expansion.
 func (s *Shell) Execute(line string) {
+	s.clearInterrupt()
 	chains, err := splitChains(line)
 	if err != nil {
 		kfmt.Printf("%s%s%s\n", ansiRed, err.Error(), ansiReset)
@@ -460,6 +582,9 @@ func (s *Shell) Execute(line string) {
 		return
 	}
 	for _, item := range chains {
+		if s.isInterrupted() {
+			break
+		}
 		if item.cond == "&&" && s.lastStatus != 0 {
 			continue
 		}
@@ -470,6 +595,9 @@ func (s *Shell) Execute(line string) {
 			return
 		}
 		for _, pl := range pipelines {
+			if s.isInterrupted() {
+				break
+			}
 			s.lastStatus = s.execPipeline(pl.cmds)
 		}
 	}
