@@ -38,6 +38,8 @@ type fileManagerState struct {
 	entryCount     int
 	selectedIdx    int
 	listScroll     int
+	previewPath    [192]byte
+	previewPathLen int
 	previewName    [64]byte
 	previewNameLen int
 	previewBuf     [fmMaxPreview]byte
@@ -594,6 +596,13 @@ func (d *Desktop) fmLoadDir(path string) {
 }
 
 func (d *Desktop) fmLoadPreview(fullPath string, displayName []byte) {
+	pl := len(fullPath)
+	if pl > len(d.fm.previewPath) {
+		pl = len(d.fm.previewPath)
+	}
+	copy(d.fm.previewPath[:pl], fullPath[:pl])
+	d.fm.previewPathLen = pl
+
 	nl := len(displayName)
 	if nl > len(d.fm.previewName) {
 		nl = len(d.fm.previewName)
@@ -655,6 +664,25 @@ func (d *Desktop) fmOpenEntry(idx int) {
 
 func (d *Desktop) fmHasParent() bool {
 	return d.fm.cwdLen > 1
+}
+
+func (d *Desktop) fmCanEditPreview() bool {
+	return d.fm.previewPathLen > 0 && d.fm.previewNameLen > 0 && !d.fm.previewErr && !d.fm.previewBinary
+}
+
+func (d *Desktop) fmRefreshAfterSave(savedPath string) {
+	if !d.fm.loaded {
+		return
+	}
+	if d.fm.previewPathLen > 0 && bytesEqStr(d.fm.previewPath[:d.fm.previewPathLen], savedPath) {
+		var nameCopy [64]byte
+		nl := d.fm.previewNameLen
+		copy(nameCopy[:nl], d.fm.previewName[:nl])
+		d.fmLoadPreview(savedPath, nameCopy[:nl])
+		if d.wins[appFiles].Open && !d.wins[appFiles].Minimized {
+			d.markDirtyWindow(appFiles)
+		}
+	}
 }
 
 func (d *Desktop) fmLayout(w *Window) (listX, listY, listW, listH, prevX, prevY, prevW, prevH int) {
@@ -761,19 +789,39 @@ func (d *Desktop) drawFileManager(w *Window) {
 	c.FillRect(prevX, prevY, prevW, prevH, colPanelBg)
 	c.DrawRect(prevX, prevY, prevW, prevH, colSurface2)
 
-	// Preview Header + Scroll buttons.
+	// Preview Header + [Edit] + Scroll buttons.
 	c.FillRect(prevX+1, prevY+1, prevW-2, 20, 0x171A28)
 	c.FillRect(prevX+1, prevY+21, prevW-2, 1, colSurface2)
 
+	canEdit := d.fmCanEditPreview()
 	if d.fm.previewNameLen > 0 {
+		maxHdrChars := (prevW - 86) / 8
+		if canEdit {
+			maxHdrChars = (prevW - 144) / 8
+		}
+		if maxHdrChars < 4 {
+			maxHdrChars = 4
+		}
 		b.reset()
-		b.rawTrunc(d.fm.previewName[:d.fm.previewNameLen], (prevW-86)/8)
+		b.rawTrunc(d.fm.previewName[:d.fm.previewNameLen], maxHdrChars)
 		b.str(" (")
 		b.u64(uint64(d.fm.previewLen))
 		b.str("B)")
 		c.DrawBytes(prevX+6, prevY+7, b.bytes(), colYellow, 1)
 	} else {
 		c.DrawText(prevX+6, prevY+7, "Click a file to preview", colMuted, 1)
+	}
+
+	// Clickable [Edit] button for text files -> opens directly in 6:Edit.
+	if canEdit {
+		ex, ey, ew, eh := prevX+prevW-74, prevY+3, 38, 15
+		editBg := colBtnDark
+		if pointInRect(d.ptrX, d.ptrY, ex, ey, ew, eh) && d.windowAt(d.ptrX, d.ptrY) == appFiles {
+			editBg = colSurface2
+		}
+		c.FillRoundedRect(ex, ey, ew, eh, 3, editBg)
+		c.DrawRect(ex, ey, ew, eh, colYellow)
+		c.DrawText(ex+3, ey+4, "Edit", colYellow, 1)
 	}
 
 	// Small preview scroll buttons (^ and v).
@@ -899,6 +947,11 @@ func (d *Desktop) handleFilesClick(w *Window, px, py int) {
 		d.markDirtyWindow(appFiles)
 		return
 	}
+	// Preview header [Edit] button -> open previewed text file in 6:Edit.
+	if d.fmCanEditPreview() && pointInRect(px, py, prevX+prevW-74, prevY+3, 38, 15) {
+		d.edOpenFile(string(d.fm.previewPath[:d.fm.previewPathLen]))
+		return
+	}
 	// Preview scroll buttons.
 	if pointInRect(px, py, prevX+prevW-32, prevY+3, 13, 15) {
 		if d.fm.previewScroll > 0 {
@@ -989,6 +1042,11 @@ func (d *Desktop) handleFilesKey(k int) {
 		}
 	case virtio.KeyPageDown:
 		d.fm.previewScroll += 5
+	case 'e', 'E':
+		if d.fmCanEditPreview() {
+			d.edOpenFile(string(d.fm.previewPath[:d.fm.previewPathLen]))
+			return
+		}
 	}
 	d.markDirtyWindow(appFiles)
 }

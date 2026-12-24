@@ -8,13 +8,15 @@ import (
 )
 
 const (
-	// Window / App IDs (matched to keyboard shortcuts 1..5).
-	appSysMon = 0 // 1: System & Net Monitor
-	appSnake  = 1 // 2: Snake
-	appLife   = 2 // 3: Conway's Game of Life
-	appFiles  = 3 // 4: File Manager
-	appTerm   = 4 // 5: Terminal
-	numApps   = 5
+	// Window / App IDs (matched to keyboard shortcuts 1..7).
+	appSysMon  = 0 // 1: System & Net Monitor
+	appSnake   = 1 // 2: Snake
+	appLife    = 2 // 3: Conway's Game of Life
+	appFiles   = 3 // 4: File Manager
+	appTerm    = 4 // 5: Terminal
+	appEditor  = 5 // 6: Text Editor
+	appBrowser = 6 // 7: Web Browser
+	numApps    = 7
 
 	titlebarH = 28
 	taskbarH  = 34
@@ -36,6 +38,7 @@ const (
 	colSubtext      uint32 = 0x9CA3BE
 	colMuted        uint32 = 0x6C7086
 	colCyan         uint32 = 0x74C7EC
+	colBlue         uint32 = 0x89B4FA
 	colTeal         uint32 = 0x94E2D5
 	colGreen        uint32 = 0xA6E3A1
 	colYellow       uint32 = 0xF9E2AF
@@ -51,6 +54,7 @@ type Window struct {
 	ID        int
 	Title     string
 	ShortName string
+	Desc      string
 	X, Y      int
 	W, H      int
 	Accent    uint32
@@ -82,13 +86,14 @@ func rectsOverlap(ax0, ay0, ax1, ay1, bx0, by0, bx1, by1 int) bool {
 	return ax0 < bx1 && ax1 > bx0 && ay0 < by1 && ay1 > by0
 }
 
-// initWindows configures the 5 desktop app windows and opens the initial
+// initWindows configures the 7 desktop app windows and opens the initial
 // overlapping workspace (System Monitor, File Manager, Terminal).
 func (d *Desktop) initWindows() {
 	d.wins[appSysMon] = Window{
 		ID:        appSysMon,
 		Title:     "System & Net Monitor",
 		ShortName: "1:Sys",
+		Desc:      "SMP cores, RAM, net, tasks",
 		X:         12,
 		Y:         14,
 		W:         380,
@@ -101,6 +106,7 @@ func (d *Desktop) initWindows() {
 		ID:        appSnake,
 		Title:     "GoOS Snake",
 		ShortName: "2:Snake",
+		Desc:      "Classic arcade snake game",
 		X:         104,
 		Y:         44,
 		W:         588,
@@ -113,6 +119,7 @@ func (d *Desktop) initWindows() {
 		ID:        appLife,
 		Title:     "Conway's Game of Life",
 		ShortName: "3:Life",
+		Desc:      "Interactive cellular life",
 		X:         84,
 		Y:         36,
 		W:         630,
@@ -125,6 +132,7 @@ func (d *Desktop) initWindows() {
 		ID:        appFiles,
 		Title:     "File Manager (VFS)",
 		ShortName: "4:Files",
+		Desc:      "Browse & preview VFS files",
 		X:         400,
 		Y:         14,
 		W:         388,
@@ -137,6 +145,7 @@ func (d *Desktop) initWindows() {
 		ID:        appTerm,
 		Title:     "GoOS Terminal",
 		ShortName: "5:Term",
+		Desc:      "Interactive shell & scroll",
 		X:         182,
 		Y:         268,
 		W:         602,
@@ -145,9 +154,35 @@ func (d *Desktop) initWindows() {
 		Open:      true,
 		Minimized: false,
 	}
+	d.wins[appEditor] = Window{
+		ID:        appEditor,
+		Title:     "GoOS Text Editor",
+		ShortName: "6:Edit",
+		Desc:      "Edit & save VFS text files",
+		X:         10,
+		Y:         18,
+		W:         378,
+		H:         518,
+		Accent:    colYellow,
+		Open:      false,
+		Minimized: false,
+	}
+	d.wins[appBrowser] = Window{
+		ID:        appBrowser,
+		Title:     "GoOS Web Browser",
+		ShortName: "7:Web",
+		Desc:      "HTTP, file:// & about:status",
+		X:         392,
+		Y:         18,
+		W:         398,
+		H:         518,
+		Accent:    colBlue,
+		Open:      false,
+		Minimized: false,
+	}
 
-	// Bottom-to-top z-order: Snake/Life behind, then SysMon -> Files -> Term (frontmost).
-	d.zOrder = [numApps]int{appSnake, appLife, appSysMon, appFiles, appTerm}
+	// Bottom-to-top z-order: closed apps behind, then SysMon -> Files -> Term (frontmost).
+	d.zOrder = [numApps]int{appSnake, appLife, appEditor, appBrowser, appSysMon, appFiles, appTerm}
 	d.focusedWin = appTerm
 	d.dragWin = -1
 }
@@ -454,15 +489,133 @@ func (d *Desktop) drawWindowChrome(w *Window) {
 }
 
 func (d *Desktop) taskbarAppRect(id int) (x, y, w, h int) {
-	return 62 + id*97, d.taskbarY() + 4, 92, 26
+	return 52 + id*79, d.taskbarY() + 4, 76, 26
 }
 
 func (d *Desktop) taskbarBrandRect() (x, y, w, h int) {
-	return 6, d.taskbarY() + 4, 50, 26
+	return 4, d.taskbarY() + 4, 44, 26
 }
 
-// drawTaskbar renders the bottom taskbar with brand launcher, app/window buttons,
-// live 4-core CPU indicator, RAM usage, and uptime clock (zero heap allocations).
+func (d *Desktop) startMenuRect() (x, y, w, h int) {
+	w = 258
+	h = 28 + numApps*28 + 1 + 26 + 4
+	x = 4
+	y = d.taskbarY() - h - 4
+	return
+}
+
+func (d *Desktop) markDirtyStartMenu() {
+	mx, my, mw, mh := d.startMenuRect()
+	d.markDirtyRect(mx-1, my-1, mw+10, mh+12)
+}
+
+func (d *Desktop) closeStartMenu() {
+	if !d.menuOpen {
+		return
+	}
+	d.menuOpen = false
+	d.markDirtyStartMenu()
+	d.markDirtyTaskbar()
+}
+
+func (d *Desktop) toggleStartMenu() {
+	d.menuOpen = !d.menuOpen
+	d.markDirtyStartMenu()
+	d.markDirtyTaskbar()
+}
+
+// drawStartMenu renders the clickable GoOS Start/Launcher popup menu above the GoOS button.
+func (d *Desktop) drawStartMenu() {
+	c := d.Canvas
+	mx, my, mw, mh := d.startMenuRect()
+	var b fmtBuf
+
+	// Drop shadow.
+	c.FillRectAlpha(mx+6, my+6, mw, mh, 0x000000, 125)
+
+	// Main surface & border.
+	c.FillRoundedRect(mx, my, mw, mh, 7, colSurface)
+	c.FillRoundedRect(mx, my, mw, 28, 7, colTitleActive)
+	c.FillRect(mx, my+21, mw, 7, colTitleActive)
+	c.FillRect(mx+1, my+27, mw-2, 1, colCyan)
+	c.DrawRect(mx, my, mw, mh, colCyan)
+
+	// Menu header.
+	c.DrawText(mx+10, my+10, "GoOS Launcher", colTextBright, 1)
+	b.reset()
+	b.ch('v')
+	b.str(d.Version)
+	c.DrawBytes(mx+mw-10-b.n*8, my+10, b.bytes(), colCyan, 1)
+
+	// 7 clickable app rows.
+	rowY := my + 29
+	for id := 0; id < numApps; id++ {
+		w := &d.wins[id]
+		hover := pointInRect(d.ptrX, d.ptrY, mx+2, rowY, mw-4, 27)
+		if hover {
+			c.FillRect(mx+2, rowY, mw-4, 27, colRowSel)
+			c.FillRect(mx+2, rowY, 3, 27, w.Accent)
+		}
+
+		// Colored app badge.
+		c.FillRoundedRect(mx+10, rowY+7, 10, 12, 2, w.Accent)
+		if w.Open && !w.Minimized {
+			c.FillCircle(mx+15, rowY+13, 2, 0x11111B)
+		}
+
+		// Title + shortcut pill.
+		titleFg := colText
+		if hover {
+			titleFg = colTextBright
+		}
+		c.DrawText(mx+26, rowY+4, w.Title, titleFg, 1)
+
+		b.reset()
+		b.ch('[')
+		b.u64(uint64(id + 1))
+		b.ch(']')
+		c.DrawBytes(mx+mw-32, rowY+4, b.bytes(), w.Accent, 1)
+
+		// Subtitle description.
+		c.DrawText(mx+26, rowY+16, w.Desc, colMuted, 1)
+		rowY += 28
+	}
+
+	// Separator & footer button: Restore Overview.
+	c.FillRect(mx+6, rowY, mw-12, 1, colSurface2)
+	footY := rowY + 4
+	footHover := pointInRect(d.ptrX, d.ptrY, mx+6, footY, mw-12, 22)
+	footBg := colBtnDark
+	footFg := colTeal
+	if footHover {
+		footBg = colSurface2
+		footFg = colTextBright
+	}
+	c.FillRoundedRect(mx+6, footY, mw-12, 22, 4, footBg)
+	c.DrawRect(mx+6, footY, mw-12, 22, colSurface2)
+	c.DrawText(mx+32, footY+7, "Restore Default Overview", footFg, 1)
+}
+
+func (d *Desktop) handleStartMenuClick(px, py int) {
+	mx, my, mw, _ := d.startMenuRect()
+	rowY := my + 29
+	for id := 0; id < numApps; id++ {
+		if pointInRect(px, py, mx+2, rowY, mw-4, 27) {
+			d.closeStartMenu()
+			d.focusWindow(id)
+			return
+		}
+		rowY += 28
+	}
+	footY := rowY + 4
+	if pointInRect(px, py, mx+6, footY, mw-12, 22) {
+		d.closeStartMenu()
+		d.restoreOverview()
+	}
+}
+
+// drawTaskbar renders the bottom taskbar with GoOS menu launcher, all 7 app buttons,
+// live 4-core CPU indicator, RAM %, and uptime clock (zero heap allocations).
 func (d *Desktop) drawTaskbar() {
 	c := d.Canvas
 	ty := d.taskbarY()
@@ -470,16 +623,19 @@ func (d *Desktop) drawTaskbar() {
 	c.FillRect(0, ty, c.Width, taskbarH, colBar)
 	c.FillRect(0, ty, c.Width, 1, colBarBorder)
 
-	// Brand launcher pill.
+	// Brand GoOS menu launcher pill (x=4..48).
 	bx, by, bw, bh := d.taskbarBrandRect()
 	brandBg := colCyan
-	if pointInRect(d.ptrX, d.ptrY, bx, by, bw, bh) {
+	if d.menuOpen || pointInRect(d.ptrX, d.ptrY, bx, by, bw, bh) {
 		brandBg = colTeal
 	}
 	c.FillRoundedRect(bx, by, bw, bh, 5, brandBg)
-	c.DrawText(bx+9, by+9, "GoOS", 0x11111B, 1)
+	if d.menuOpen {
+		c.DrawRect(bx, by, bw, bh, colTextBright)
+	}
+	c.DrawText(bx+6, by+9, "GoOS", 0x11111B, 1)
 
-	// App launcher + active window buttons.
+	// 7 app launcher + active window buttons (x=52..602, each 76px wide + 3px gap).
 	for id := 0; id < numApps; id++ {
 		w := &d.wins[id]
 		rx, ry, rw, rh := d.taskbarAppRect(id)
@@ -515,39 +671,39 @@ func (d *Desktop) drawTaskbar() {
 		if !w.Open {
 			dotCol = gfx.Blend(colBar, w.Accent, 120)
 		}
-		c.FillRoundedRect(rx+6, ry+8, 8, 10, 2, dotCol)
+		c.FillRoundedRect(rx+5, ry+8, 6, 10, 2, dotCol)
 		if w.Open && w.Minimized {
-			c.FillRect(rx+8, ry+10, 4, 6, bg)
+			c.FillRect(rx+7, ry+10, 2, 6, bg)
 		}
 
-		c.DrawText(rx+19, ry+9, w.ShortName, fg, 1)
+		c.DrawText(rx+15, ry+9, w.ShortName, fg, 1)
 
 		// Bottom running/active indicator bar.
 		if isFocused {
-			c.FillRect(rx+10, ry+rh-2, rw-20, 2, w.Accent)
+			c.FillRect(rx+8, ry+rh-2, rw-16, 2, w.Accent)
 		} else if w.Open && !w.Minimized {
-			c.FillRect(rx+24, ry+rh-2, rw-48, 2, gfx.Blend(colBar, w.Accent, 150))
+			c.FillRect(rx+20, ry+rh-2, rw-40, 2, gfx.Blend(colBar, w.Accent, 150))
 		}
 	}
 
-	// Right system tray: CPU cores + spark, RAM %, and uptime clock.
+	// Compact right system tray (x=606..796): 4C + bars, RAM%, and HH:MM:SS clock.
 	var fb fmtBuf
 
-	// 1) CPU / SMP indicator pill.
-	cpuX, cpuY, cpuW, cpuH := 556, ty+4, 78, 26
+	// 1) CPU / SMP indicator pill (x=606..654, w=48).
+	cpuX, cpuY, cpuW, cpuH := 606, ty+4, 48, 26
 	c.FillRoundedRect(cpuX, cpuY, cpuW, cpuH, 5, colBtnDark)
 	c.DrawRect(cpuX, cpuY, cpuW, cpuH, 0x2C2F44)
 	online := smp.OnlineCount()
 	fb.reset()
 	fb.u64(uint64(online))
-	fb.str("C")
-	c.DrawBytes(cpuX+6, cpuY+9, fb.bytes(), colGreen, 1)
+	fb.ch('C')
+	c.DrawBytes(cpuX+4, cpuY+9, fb.bytes(), colGreen, 1)
 
-	// 4 mini core activity bars inside CPU pill.
+	// 4 mini core activity bars inside CPU pill (x+24..x+43).
 	snap := smp.Snapshot()
 	curDelta := d.sparkHist[(d.sparkIdx+len(d.sparkHist)-1)%len(d.sparkHist)]
 	for cid := 0; cid < smp.MaxCores; cid++ {
-		barX := cpuX + 28 + cid*11
+		barX := cpuX + 24 + cid*5
 		barH := 4
 		barCol := colMuted
 		if snap[cid].Online != 0 {
@@ -566,11 +722,11 @@ func (d *Desktop) drawTaskbar() {
 				}
 			}
 		}
-		c.FillRect(barX, cpuY+21-barH, 7, barH, barCol)
+		c.FillRect(barX, cpuY+21-barH, 4, barH, barCol)
 	}
 
-	// 2) RAM usage pill.
-	ramX, ramY, ramW, ramH := 639, ty+4, 76, 26
+	// 2) RAM usage pill (x=657..721, w=64).
+	ramX, ramY, ramW, ramH := 657, ty+4, 64, 26
 	c.FillRoundedRect(ramX, ramY, ramW, ramH, 5, colBtnDark)
 	c.DrawRect(ramX, ramY, ramW, ramH, 0x2C2F44)
 	pm := mm.Stats()
@@ -579,13 +735,17 @@ func (d *Desktop) drawTaskbar() {
 		pct = (pm.UsedPages * 100) / pm.TotalPages
 	}
 	fb.reset()
-	fb.str("RAM ")
-	fb.u64(pct)
-	fb.ch('%')
-	c.DrawBytes(ramX+8, ramY+9, fb.bytes(), colTeal, 1)
+	if pct >= 100 {
+		fb.str("RAM100%")
+	} else {
+		fb.str("RAM ")
+		fb.u64(pct)
+		fb.ch('%')
+	}
+	c.DrawBytes(ramX+4, ramY+9, fb.bytes(), colTeal, 1)
 
-	// 3) Live uptime clock pill.
-	clkX, clkY, clkW, clkH := 720, ty+4, 74, 26
+	// 3) Live uptime clock pill (x=724..796, w=72).
+	clkX, clkY, clkW, clkH := 724, ty+4, 72, 26
 	c.FillRoundedRect(clkX, clkY, clkW, clkH, 5, colBtnDark)
 	c.DrawRect(clkX, clkY, clkW, clkH, 0x2C2F44)
 	sec := timer.UptimeMs() / 1000
@@ -595,15 +755,18 @@ func (d *Desktop) drawTaskbar() {
 	fb.twoDigit((sec / 60) % 60)
 	fb.ch(':')
 	fb.twoDigit(sec % 60)
-	c.DrawBytes(clkX+5, clkY+9, fb.bytes(), colYellow, 1)
+	c.DrawBytes(clkX+4, clkY+9, fb.bytes(), colYellow, 1)
 }
 
 // handleTaskbarClick processes a left-click on the bottom taskbar.
 func (d *Desktop) handleTaskbarClick(px, py int) {
 	bx, by, bw, bh := d.taskbarBrandRect()
 	if pointInRect(px, py, bx, by, bw, bh) {
-		d.restoreOverview()
+		d.toggleStartMenu()
 		return
+	}
+	if d.menuOpen {
+		d.closeStartMenu()
 	}
 	for id := 0; id < numApps; id++ {
 		rx, ry, rw, rh := d.taskbarAppRect(id)
