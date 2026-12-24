@@ -62,6 +62,10 @@ func (s *Stack) HTTPGet(rawURL string) (statusCode int, body []byte, err error) 
 	for len(raw) < httpMaxRespBytes {
 		n, rerr := conn.Read(buf[:])
 		if n > 0 {
+			rem := httpMaxRespBytes - len(raw)
+			if n > rem {
+				n = rem
+			}
 			raw = append(raw, buf[:n]...)
 			if hdrEnd < 0 {
 				if idx := findHeaderEnd(raw); idx >= 0 {
@@ -69,10 +73,19 @@ func (s *Stack) HTTPGet(rawURL string) (statusCode int, body []byte, err error) 
 					statusCode, contentLength, isChunked = parseHTTPHeaders(raw[:hdrEnd])
 				}
 			}
-			if hdrEnd >= 0 && contentLength >= 0 {
-				bodyLen := len(raw) - (hdrEnd + 4)
-				if bodyLen >= contentLength {
-					return statusCode, raw[hdrEnd+4 : hdrEnd+4+contentLength], nil
+			if hdrEnd >= 0 {
+				if isChunked {
+					if chunkedComplete(raw[hdrEnd+4:]) {
+						decoded, complete := decodeChunked(raw[hdrEnd+4:])
+						if complete {
+							return statusCode, decoded, nil
+						}
+					}
+				} else if contentLength >= 0 {
+					bodyLen := len(raw) - (hdrEnd + 4)
+					if bodyLen >= contentLength {
+						return statusCode, raw[hdrEnd+4 : hdrEnd+4+contentLength], nil
+					}
 				}
 			}
 		}
@@ -80,9 +93,6 @@ func (s *Stack) HTTPGet(rawURL string) (statusCode int, body []byte, err error) 
 			break
 		}
 		if rerr != nil {
-			if hdrEnd >= 0 {
-				break
-			}
 			return 0, nil, rerr
 		}
 	}
@@ -92,9 +102,19 @@ func (s *Stack) HTTPGet(rawURL string) (statusCode int, body []byte, err error) 
 	}
 	respBody := raw[hdrEnd+4:]
 	if isChunked {
-		respBody = decodeChunked(respBody)
-	} else if contentLength >= 0 && len(respBody) > contentLength {
-		respBody = respBody[:contentLength]
+		decoded, complete := decodeChunked(respBody)
+		if !complete {
+			return statusCode, decoded, ErrClosed
+		}
+		return statusCode, decoded, nil
+	}
+	if contentLength >= 0 {
+		if len(respBody) < contentLength && len(raw) < httpMaxRespBytes {
+			return statusCode, respBody, ErrClosed
+		}
+		if len(respBody) > contentLength {
+			respBody = respBody[:contentLength]
+		}
 	}
 	return statusCode, respBody, nil
 }
@@ -230,6 +250,7 @@ func parseHTTPHeaders(hdr []byte) (statusCode int, contentLength int, chunked bo
 		key := line[:colon]
 		val := trimSpaces(line[colon+1:])
 		if eqFoldASCII(key, "content-length") {
+			const maxHeaderCL = 1 << 30
 			cl := 0
 			ok := len(val) > 0
 			for j := 0; j < len(val); j++ {
@@ -237,7 +258,12 @@ func parseHTTPHeaders(hdr []byte) (statusCode int, contentLength int, chunked bo
 					ok = false
 					break
 				}
-				cl = cl*10 + int(val[j]-'0')
+				d := int(val[j] - '0')
+				if cl > (maxHeaderCL-d)/10 {
+					ok = false
+					break
+				}
+				cl = cl*10 + d
 			}
 			if ok {
 				contentLength = cl
@@ -247,6 +273,10 @@ func parseHTTPHeaders(hdr []byte) (statusCode int, contentLength int, chunked bo
 				chunked = true
 			}
 		}
+	}
+	// RFC 7230 §3.3.3: Transfer-Encoding overrides Content-Length.
+	if chunked {
+		contentLength = -1
 	}
 	return statusCode, contentLength, chunked
 }
@@ -278,18 +308,18 @@ func eqFoldASCII(b []byte, target string) bool {
 	return true
 }
 
-func decodeChunked(data []byte) []byte {
-	var out []byte
+func chunkedComplete(data []byte) bool {
 	i := 0
 	for i < len(data) {
 		lineStart := i
 		for i < len(data) && data[i] != '\n' {
 			i++
 		}
-		line := data[lineStart:i]
-		if i < len(data) && data[i] == '\n' {
-			i++
+		if i >= len(data) {
+			return false
 		}
+		line := data[lineStart:i]
+		i++
 		size := 0
 		gotDigit := false
 		for j := 0; j < len(line); j++ {
@@ -306,17 +336,79 @@ func decodeChunked(data []byte) []byte {
 			case c >= 'A' && c <= 'F':
 				d = int(c-'A') + 10
 			default:
-				return out
+				return false
+			}
+			if size > (httpMaxRespBytes-d)/16 {
+				return false
 			}
 			size = size*16 + d
 			gotDigit = true
 		}
-		if !gotDigit || size == 0 {
-			break
+		if !gotDigit {
+			return false
 		}
-		if i+size > len(data) {
-			out = append(out, data[i:]...)
-			break
+		if size == 0 {
+			return true
+		}
+		if size > len(data)-i {
+			return false
+		}
+		i += size
+		if i < len(data) && data[i] == '\r' {
+			i++
+		}
+		if i < len(data) && data[i] == '\n' {
+			i++
+		}
+	}
+	return false
+}
+
+func decodeChunked(data []byte) ([]byte, bool) {
+	var out []byte
+	i := 0
+	for i < len(data) {
+		lineStart := i
+		for i < len(data) && data[i] != '\n' {
+			i++
+		}
+		if i >= len(data) {
+			return out, false // incomplete chunk-size line
+		}
+		line := data[lineStart:i]
+		i++ // consume '\n'
+		size := 0
+		gotDigit := false
+		for j := 0; j < len(line); j++ {
+			c := line[j]
+			if c == ';' || c == '\r' || c == ' ' {
+				break
+			}
+			var d int
+			switch {
+			case c >= '0' && c <= '9':
+				d = int(c - '0')
+			case c >= 'a' && c <= 'f':
+				d = int(c-'a') + 10
+			case c >= 'A' && c <= 'F':
+				d = int(c-'A') + 10
+			default:
+				return out, false
+			}
+			if size > (httpMaxRespBytes-d)/16 {
+				return out, false
+			}
+			size = size*16 + d
+			gotDigit = true
+		}
+		if !gotDigit {
+			return out, false
+		}
+		if size == 0 {
+			return out, true
+		}
+		if size > len(data)-i {
+			return out, false
 		}
 		out = append(out, data[i:i+size]...)
 		i += size
@@ -327,7 +419,7 @@ func decodeChunked(data []byte) []byte {
 			i++
 		}
 	}
-	return out
+	return out, false
 }
 
 // --- Built-in Segmented HTTP/1.0 Server (Port 80) ---

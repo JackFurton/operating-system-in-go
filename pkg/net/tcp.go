@@ -728,12 +728,12 @@ func (s *Stack) tickTCP() {
 				mssOpt = tcpMSS
 				doSend = true
 			case TCPEstablished, TCPFinWait1, TCPCloseWait, TCPLastAck:
-				if c.txLen > 0 {
+				if c.txSent > 0 {
 					mss := c.peerMSS
 					if mss < tcpMinMSS || mss > tcpMSS {
 						mss = tcpMSS
 					}
-					chunk := c.txLen
+					chunk := c.txSent
 					if chunk > mss {
 						chunk = mss
 					}
@@ -923,8 +923,12 @@ func (s *Stack) handleTCP(srcMAC [6]byte, srcIP [4]byte, tcp []byte) {
 	// Update peer window and process ACKs in ESTABLISHED / FIN_WAIT_1 / FIN_WAIT_2 / CLOSE_WAIT / LAST_ACK.
 	needFlush := false
 	if flags&tcpFlagACK != 0 {
-		if segWnd > 0 || c.sndWnd > 0 {
+		if seqGE(segAck, c.sndUna) && seqLE(segAck, c.sndNxt) {
+			oldWnd := c.sndWnd
 			c.sndWnd = uint32(segWnd)
+			if c.sndWnd > oldWnd && (c.txLen > c.txSent || c.finQueued || (c.isHTTPServer && c.httpOff < len(c.httpResp))) {
+				needFlush = true
+			}
 		}
 		if seqGT(segAck, c.sndUna) && seqLE(segAck, c.sndNxt) {
 			acked := int(segAck - c.sndUna)
@@ -969,6 +973,7 @@ func (s *Stack) handleTCP(srcMAC [6]byte, srcIP [4]byte, tcp []byte) {
 	needAck := false
 	inPayload := payload
 	inSeq := segSeq
+	finSeq := segSeq + uint32(len(payload))
 
 	if c.state == TCPEstablished || c.state == TCPFinWait1 || c.state == TCPFinWait2 {
 		if len(inPayload) > 0 {
@@ -999,7 +1004,7 @@ func (s *Stack) handleTCP(srcMAC [6]byte, srcIP [4]byte, tcp []byte) {
 			}
 		}
 
-		if flags&tcpFlagFIN != 0 && (inSeq+uint32(len(inPayload)) == c.rcvNxt) {
+		if flags&tcpFlagFIN != 0 && finSeq == c.rcvNxt {
 			c.rcvNxt++
 			c.peerFIN = true
 			needAck = true
