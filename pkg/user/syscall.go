@@ -212,7 +212,10 @@ func sysWrite(p *userProc, fd uint64, bufVA, length uintptr) uint64 {
 	if length == 0 {
 		return 0
 	}
-	if length > maxSysIOLen || !validateUserReadable(p.rootL1, bufVA, length) {
+	if length > maxSysIOLen {
+		length = maxSysIOLen
+	}
+	if !validateUserReadable(p.rootL1, bufVA, length) {
 		return errEFAULT
 	}
 
@@ -329,6 +332,9 @@ func sysStat(p *userProc, pathVA, statVA uintptr) uint64 {
 	if errno != 0 {
 		return errno
 	}
+	if len(path) == 0 {
+		return errENOENT
+	}
 	if !validateUserWritable(p.rootL1, statVA, userStatSize) {
 		return errEFAULT
 	}
@@ -390,6 +396,9 @@ func sysGetdents(p *userProc, fdOrPath uint64, bufVA, bufLen uintptr) uint64 {
 		if errno != 0 {
 			return errno
 		}
+		if len(path) == 0 {
+			return errENOENT
+		}
 		list, err := vfs.List(path)
 		if err != nil {
 			return vfsErrToErrno(err)
@@ -427,6 +436,9 @@ func sysMkdir(p *userProc, pathVA uintptr) uint64 {
 	if errno != 0 {
 		return errno
 	}
+	if len(path) == 0 {
+		return errENOENT
+	}
 	if err := vfs.Mkdir(path); err != nil {
 		return vfsErrToErrno(err)
 	}
@@ -437,6 +449,9 @@ func sysUnlink(p *userProc, pathVA uintptr) uint64 {
 	path, errno := copyCStringFromUser(p.rootL1, pathVA, maxUserPathLen)
 	if errno != 0 {
 		return errno
+	}
+	if len(path) == 0 {
+		return errENOENT
 	}
 	if err := vfs.Remove(path); err != nil {
 		return vfsErrToErrno(err)
@@ -452,6 +467,9 @@ func sysRename(p *userProc, oldVA, newVA uintptr) uint64 {
 	newPath, errno := copyCStringFromUser(p.rootL1, newVA, maxUserPathLen)
 	if errno != 0 {
 		return errno
+	}
+	if len(oldPath) == 0 || len(newPath) == 0 {
+		return errENOENT
 	}
 	if err := vfs.Rename(oldPath, newPath); err != nil {
 		return vfsErrToErrno(err)
@@ -541,6 +559,15 @@ func sysSpawn(p *userProc, pathVA, argvVA, fdsVA uintptr) uint64 {
 			argsBuf[argc] = argStr
 			argc++
 		}
+		if argc == maxArgc {
+			termPtr, ok := readUserU64(p.rootL1, argvVA+uintptr(maxArgc)*8)
+			if !ok {
+				return errEFAULT
+			}
+			if termPtr != 0 {
+				return errEINVAL
+			}
+		}
 	}
 	var args []string
 	if argc == 0 {
@@ -596,7 +623,7 @@ func sysSpawn(p *userProc, pathVA, argvVA, fdsVA uintptr) uint64 {
 		return vfsErrToErrno(err)
 	}
 
-	pid, serr := spawnELFWithOpenFiles(path, elfData, args, childFDs)
+	pid, serr := spawnELFWithOpenFiles(path, elfData, args, childFDs, p.pid)
 	if serr != nil {
 		switch serr {
 		case ErrBadELF, ErrBadAddr:
@@ -619,7 +646,7 @@ func sysWaitPID(p *userProc, pid int64, statusVA uintptr) uint64 {
 	if statusVA != 0 && !validateUserWritable(p.rootL1, statusVA, 8) {
 		return errEFAULT
 	}
-	code, ok := WaitPID(int(pid))
+	code, ok := waitPIDChecked(int(pid), p.pid)
 	if !ok {
 		return errECHILD
 	}

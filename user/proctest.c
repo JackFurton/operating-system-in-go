@@ -230,6 +230,28 @@ void _start(void) {
     if (sys_dns_resolve("10.0.2.2", (uint8_t *)_start) != -EFAULT) fail("dns RO buf", -1);
     printf("[proctest] [OK] all -EFAULT bounds checks (kernel/unmapped/RO)\n");
 
+    /* 8. Edge-case validation: empty paths, >64KiB write_all, >32 argv rejection, non-child waitpid */
+    if (sys_stat("", &st) != -ENOENT) fail("stat empty path", -1);
+    if (sys_mkdir("") != -ENOENT) fail("mkdir empty path", -1);
+    if (sys_unlink("") != -ENOENT) fail("unlink empty path", -1);
+    if (sys_rename("", "/x") != -ENOENT) fail("rename empty old", -1);
+    if (sys_rename("/x", "") != -ENOENT) fail("rename empty new", -1);
+    if (sys_waitpid(1, &status) != -ECHILD) fail("waitpid non-child", -1);
+
+    char *too_many[34];
+    for (int i = 0; i < 33; i++) too_many[i] = "x";
+    too_many[33] = NULL;
+    if (sys_spawn("/bin/ucat", too_many, NULL) != -EINVAL) fail("spawn >32 argv", -1);
+
+    int64_t nullfd = sys_open("/dev/null", O_WRONLY);
+    if (nullfd < 0) fail("open /dev/null", nullfd);
+    char *big = (char *)malloc(70000);
+    if (big == NULL) fail("malloc(70000)", -1);
+    memset(big, 'Z', 70000);
+    if (write_all((int)nullfd, big, 70000) != 70000) fail("write_all >64KiB", -1);
+    sys_close((int)nullfd);
+    printf("[proctest] [OK] edge cases (empty paths, >64KiB write, >32 argv, non-child waitpid)\n");
+
     printf("[proctest] ALL TESTS PASSED\n");
     sys_exit(0);
 }

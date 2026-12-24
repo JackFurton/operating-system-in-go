@@ -285,20 +285,28 @@ func openDirFile(path string) (*dirFile, error) {
 }
 
 func (d *dirFile) Read(p []byte) (int, error) {
-	if d.closed {
+	dirFileLock.Lock()
+	closed := d.closed
+	dirFileLock.Unlock()
+	if closed {
 		return 0, vfs.ErrClosed
 	}
 	return 0, vfs.ErrIsDir
 }
 
 func (d *dirFile) Write(p []byte) (int, error) {
-	if d.closed {
+	dirFileLock.Lock()
+	closed := d.closed
+	dirFileLock.Unlock()
+	if closed {
 		return 0, vfs.ErrClosed
 	}
 	return 0, vfs.ErrIsDir
 }
 
 func (d *dirFile) Seek(offset int64, whence int) (int64, error) {
+	dirFileLock.Lock()
+	defer dirFileLock.Unlock()
 	if d.closed {
 		return 0, vfs.ErrClosed
 	}
@@ -310,10 +318,14 @@ func (d *dirFile) Seek(offset int64, whence int) (int64, error) {
 }
 
 func (d *dirFile) Stat() (vfs.FileInfo, error) {
-	if d.closed {
+	dirFileLock.Lock()
+	closed := d.closed
+	path := d.path
+	dirFileLock.Unlock()
+	if closed {
 		return vfs.FileInfo{}, vfs.ErrClosed
 	}
-	return vfs.Stat(d.path)
+	return vfs.Stat(path)
 }
 
 func (d *dirFile) Close() error {
@@ -332,14 +344,18 @@ func (d *dirFile) Close() error {
 }
 
 func (d *dirFile) nextEntries(maxCount int) []vfs.Entry {
+	dirFileLock.Lock()
 	if d.closed || maxCount <= 0 || d.cursor >= len(d.entries) {
+		dirFileLock.Unlock()
 		return nil
 	}
-	end := d.cursor + maxCount
+	start := d.cursor
+	end := start + maxCount
 	if end > len(d.entries) {
 		end = len(d.entries)
 	}
-	out := d.entries[d.cursor:end]
+	out := d.entries[start:end]
 	d.cursor = end
+	dirFileLock.Unlock()
 	return out
 }

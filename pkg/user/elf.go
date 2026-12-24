@@ -66,22 +66,23 @@ func enterUserMode(entryVA, userSP, argc, argvVA uint64, retCtx *RetCtx) int64
 func exitUserMode(retCtx *RetCtx, exitCode int64)
 
 type userProc struct {
-	inUse    bool
-	running  bool
-	exited   bool
-	pid      int
-	tid      uint32
-	rootL1   uintptr
-	entry    uintptr
-	userSP   uintptr
-	argc     uint64
-	argvVA   uintptr
-	brkBase  uintptr
-	brkCur   uintptr
-	brkMax   uintptr
-	exitCode int64
-	retCtx   RetCtx
-	fds      [MaxFDs]*openFile
+	inUse     bool
+	running   bool
+	exited    bool
+	pid       int
+	parentPID int
+	tid       uint32
+	rootL1    uintptr
+	entry     uintptr
+	userSP    uintptr
+	argc      uint64
+	argvVA    uintptr
+	brkBase   uintptr
+	brkCur    uintptr
+	brkMax    uintptr
+	exitCode  int64
+	retCtx    RetCtx
+	fds       [MaxFDs]*openFile
 }
 
 func (p *userProc) waitKey() uintptr {
@@ -141,7 +142,7 @@ func SpawnELFIO(name string, elfData []byte, args []string, stdin, stdout, stder
 	if !ok {
 		return -1, ErrBusy
 	}
-	pid, err := spawnELFInternal(name, elfData, args, stdFDs, false)
+	pid, err := spawnELFInternal(name, elfData, args, stdFDs, 0)
 	if err != nil {
 		for i := 0; i < 3; i++ {
 			stdFDs[i].discardWithoutClose()
@@ -153,13 +154,13 @@ func SpawnELFIO(name string, elfData []byte, args []string, stdin, stdout, stder
 
 // spawnELFWithOpenFiles spawns an EL0 child inheriting refcounted *openFile
 // entries from a parent process (used by SYS_SPAWN).
-func spawnELFWithOpenFiles(name string, elfData []byte, args []string, inherited [3]*openFile) (int, error) {
+func spawnELFWithOpenFiles(name string, elfData []byte, args []string, inherited [3]*openFile, parentPID int) (int, error) {
 	for i := 0; i < 3; i++ {
 		if inherited[i] != nil {
 			inherited[i].incRef()
 		}
 	}
-	pid, err := spawnELFInternal(name, elfData, args, inherited, true)
+	pid, err := spawnELFInternal(name, elfData, args, inherited, parentPID)
 	if err != nil {
 		for i := 0; i < 3; i++ {
 			if inherited[i] != nil {
@@ -171,7 +172,7 @@ func spawnELFWithOpenFiles(name string, elfData []byte, args []string, inherited
 	return pid, nil
 }
 
-func spawnELFInternal(name string, elfData []byte, args []string, stdFDs [3]*openFile, _ bool) (int, error) {
+func spawnELFInternal(name string, elfData []byte, args []string, stdFDs [3]*openFile, parentPID int) (int, error) {
 	if name == "" {
 		name = "el0"
 	}
@@ -216,6 +217,7 @@ func spawnELFInternal(name string, elfData []byte, args []string, stdFDs [3]*ope
 	p.brkBase = brkBase
 	p.brkCur = brkBase
 	p.brkMax = stackGuard
+	p.parentPID = parentPID
 	p.fds[0] = stdFDs[0]
 	p.fds[1] = stdFDs[1]
 	p.fds[2] = stdFDs[2]
@@ -239,6 +241,13 @@ func spawnELFInternal(name string, elfData []byte, args []string, stdFDs [3]*ope
 // reaps its process table slot, and returns (exitCode, true). Returns (-1, false)
 // if pid does not correspond to an active or un-reaped user process.
 func WaitPID(pid int) (int64, bool) {
+	return waitPIDChecked(pid, 0)
+}
+
+// waitPIDChecked enforces parent-child ownership when expectedParentPID > 0
+// (used by SYS_WAITPID) while allowing kernel callers (expectedParentPID == 0)
+// to reap any spawned EL0 process.
+func waitPIDChecked(pid, expectedParentPID int) (int64, bool) {
 	if pid <= 0 {
 		return -1, false
 	}
@@ -250,6 +259,10 @@ func WaitPID(pid int) (int64, bool) {
 		idx := -1
 		for i := 0; i < MaxProcs; i++ {
 			if procs[i].inUse && procs[i].pid == pid {
+				if expectedParentPID > 0 && procs[i].parentPID != expectedParentPID {
+					procLock.Unlock()
+					return -1, false
+				}
 				idx = i
 				break
 			}
