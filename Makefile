@@ -16,7 +16,7 @@ DISK_IMG   := $(BUILD_DIR)/disk.img
 ASM_SRCS := $(wildcard kernel/arch/aarch64/*.S)
 ASM_OBJS := $(patsubst kernel/arch/aarch64/%.S,$(BUILD_DIR)/arch/%.o,$(ASM_SRCS))
 
-USER_PROGS := hello fib fault
+USER_PROGS := hello fib fault ucat uls uwc ugrep sysinfo httpget proctest
 USER_ELFS  := $(patsubst %,pkg/userbin/bin/%.elf,$(USER_PROGS))
 
 TARGET_JSON := targets/aarch64-virt.json
