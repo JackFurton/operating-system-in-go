@@ -37,6 +37,7 @@ var (
 	heapTotalBytes uint64
 	heapAllocCount uint64
 	heapFreeCount  uint64
+	heapLock       uint32
 )
 
 // InitHeap reserves numPages contiguous pages from the PMM for the kernel heap.
@@ -71,7 +72,7 @@ func Kmalloc(size uintptr) unsafe.Pointer {
 	size = alignUp(size, heapAlign)
 
 	state := psci.SaveAndDisableIRQs()
-	defer psci.RestoreIRQs(state)
+	RawSpinLock(&heapLock)
 
 	for cur := heapHead; cur != nil; cur = cur.next {
 		if cur.free == 0 || cur.size < size {
@@ -95,13 +96,19 @@ func Kmalloc(size uintptr) unsafe.Pointer {
 		heapAllocCount++
 
 		payload := uintptr(unsafe.Pointer(cur)) + blockHeaderSize
-		// Zero payload bytes.
+		RawSpinUnlock(&heapLock)
+		psci.RestoreIRQs(state)
+
+		// Zero payload bytes outside lock.
 		b := (*[1 << 28]byte)(unsafe.Pointer(payload))
 		for i := uintptr(0); i < size; i++ {
 			b[i] = 0
 		}
 		return unsafe.Pointer(payload)
 	}
+
+	RawSpinUnlock(&heapLock)
+	psci.RestoreIRQs(state)
 	return nil
 }
 
@@ -112,11 +119,13 @@ func Kfree(ptr unsafe.Pointer) {
 	}
 
 	state := psci.SaveAndDisableIRQs()
-	defer psci.RestoreIRQs(state)
+	RawSpinLock(&heapLock)
 
 	hdrAddr := uintptr(ptr) - blockHeaderSize
 	blk := (*heapBlock)(unsafe.Pointer(hdrAddr))
 	if blk.magic != heapMagic || blk.free == 1 {
+		RawSpinUnlock(&heapLock)
+		psci.RestoreIRQs(state)
 		return
 	}
 
@@ -132,12 +141,15 @@ func Kfree(ptr unsafe.Pointer) {
 		}
 		cur = cur.next
 	}
+
+	RawSpinUnlock(&heapLock)
+	psci.RestoreIRQs(state)
 }
 
 // GetHeapStats inspects the free list to compute live heap statistics.
 func GetHeapStats() HeapStats {
 	state := psci.SaveAndDisableIRQs()
-	defer psci.RestoreIRQs(state)
+	RawSpinLock(&heapLock)
 
 	st := HeapStats{
 		TotalBytes: heapTotalBytes,
@@ -152,5 +164,8 @@ func GetHeapStats() HeapStats {
 			st.UsedBytes += uint64(cur.size)
 		}
 	}
+
+	RawSpinUnlock(&heapLock)
+	psci.RestoreIRQs(state)
 	return st
 }

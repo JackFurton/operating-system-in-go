@@ -31,6 +31,7 @@ var (
 	irqCount         uint64
 	postIRQHook      func()
 	lowerSyncHandler func(frame *TrapFrame, esr uint64, far uint64)
+	lowerIRQRetHook  func()
 )
 
 // Init installs the EL1 exception vector table into VBAR_EL1.
@@ -54,6 +55,11 @@ func SetPostIRQHook(fn func()) {
 // SetLowerSyncHandler registers the EL0 synchronous trap handler (SVC syscalls and EL0 faults).
 func SetLowerSyncHandler(fn func(frame *TrapFrame, esr uint64, far uint64)) {
 	lowerSyncHandler = fn
+}
+
+// SetLowerIRQReturnHook registers a callback invoked right before returning from an IRQ to EL0.
+func SetLowerIRQReturnHook(fn func()) {
+	lowerIRQRetHook = fn
 }
 
 // DecodeEC returns a readable label for an AArch64 ESR_EL1 Exception Class.
@@ -94,6 +100,11 @@ func goosHandleIRQ(frame *TrapFrame) {
 
 	if postIRQHook != nil {
 		postIRQHook()
+	}
+
+	// If returning to EL0t (SPSR.M[3:0] == 0), allow userspace manager to handle pending kills.
+	if lowerIRQRetHook != nil && (frame.SPSR&0xF) == 0 {
+		lowerIRQRetHook()
 	}
 }
 

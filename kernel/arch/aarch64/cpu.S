@@ -141,7 +141,26 @@ enableMMU:
     isb
     ret
 
-/* void flushTLB(void) -> Invalidate all EL1 TLB entries */
+/* void cpuDSBIshSt(void) -> Inner-Shareable store barrier for page table updates */
+.global cpuDSBIshSt
+.type cpuDSBIshSt, %function
+cpuDSBIshSt:
+    dsb     ishst
+    ret
+
+/* void switchTTBR0(uint64 ttbr0) -> Switch EL0/user page table root and flush local TLB */
+.global switchTTBR0
+.type switchTTBR0, %function
+switchTTBR0:
+    dsb     ishst
+    msr     ttbr0_el1, x0
+    isb
+    tlbi    vmalle1
+    dsb     nsh
+    isb
+    ret
+
+/* void flushTLB(void) -> Invalidate all EL1 TLB entries across inner-shareable domain */
 .global flushTLB
 .type flushTLB, %function
 flushTLB:
@@ -156,6 +175,27 @@ flushTLB:
 .type readSCTLR, %function
 readSCTLR:
     mrs     x0, sctlr_el1
+    ret
+
+/* void cleanDCacheRange(uintptr addr, uintptr size) -> Clean D-cache to PoU (dc cvau) */
+.global cleanDCacheRange
+.type cleanDCacheRange, %function
+cleanDCacheRange:
+    cbz     x1, 2f
+    add     x1, x0, x1
+    mrs     x3, ctr_el0
+    ubfx    x3, x3, #16, #4
+    mov     x2, #4
+    lsl     x2, x2, x3         /* x2 = D-cache minimum line size in bytes */
+    sub     x3, x2, #1
+    bic     x0, x0, x3         /* align start down to cache line */
+1:
+    dc      cvau, x0
+    add     x0, x0, x2
+    cmp     x0, x1
+    b.lo    1b
+    dsb     ish
+2:
     ret
 
 /* void flushICache(void) -> Synchronize instruction cache after loading executable code */

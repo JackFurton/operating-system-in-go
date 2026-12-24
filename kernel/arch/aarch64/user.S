@@ -1,31 +1,39 @@
 /*
  * GoOS AArch64 EL1 <-> EL0 User Mode Transition
  *
- * UserRetCtx layout (14 * 8 = 112 bytes):
+ * UserRetCtx layout (22 * 8 = 176 bytes):
  *   0x00: x19, x20
  *   0x10: x21, x22
  *   0x20: x23, x24
  *   0x30: x25, x26
  *   0x40: x27, x28
  *   0x50: x29 (FP), x30 (LR)
- *   0x60: sp
+ *   0x60: sp, (pad)
+ *   0x70: d8,  d9
+ *   0x80: d10, d11
+ *   0x90: d12, d13
+ *   0xA0: d14, d15
  */
 
 .section .text
 
-/* int64 enterUserMode(uint64 entryVA, uint64 userSP, UserRetCtx *retCtx) */
+/* int64 enterUserMode(uint64 entryVA, uint64 userSP, uint64 argc, uint64 argvVA, UserRetCtx *retCtx) */
 .global enterUserMode
 .type enterUserMode, %function
 enterUserMode:
-    /* Save EL1 callee-saved state so exitUserMode can return cleanly to ExecELF */
-    stp     x19, x20, [x2, #0x00]
-    stp     x21, x22, [x2, #0x10]
-    stp     x23, x24, [x2, #0x20]
-    stp     x25, x26, [x2, #0x30]
-    stp     x27, x28, [x2, #0x40]
-    stp     x29, x30, [x2, #0x50]
+    /* Save EL1 callee-saved state so exitUserMode can return cleanly to runProc */
+    stp     x19, x20, [x4, #0x00]
+    stp     x21, x22, [x4, #0x10]
+    stp     x23, x24, [x4, #0x20]
+    stp     x25, x26, [x4, #0x30]
+    stp     x27, x28, [x4, #0x40]
+    stp     x29, x30, [x4, #0x50]
     mov     x9, sp
-    str     x9,       [x2, #0x60]
+    str     x9,       [x4, #0x60]
+    stp     d8,  d9,  [x4, #0x70]
+    stp     d10, d11, [x4, #0x80]
+    stp     d12, d13, [x4, #0x90]
+    stp     d14, d15, [x4, #0xA0]
 
     /* Mask IRQs while staging EL0 return state */
     msr     daifset, #2
@@ -35,9 +43,9 @@ enterUserMode:
     msr     spsr_el1, xzr
     isb
 
-    /* Clear user-visible GPRs to avoid leaking kernel addresses into EL0 */
-    mov     x0, xzr
-    mov     x1, xzr
+    /* Pass argc in x0 and argv pointer in x1; clear remaining GPRs to avoid kernel leaks */
+    mov     x0, x2
+    mov     x1, x3
     mov     x2, xzr
     mov     x3, xzr
     mov     x4, xzr
@@ -85,6 +93,10 @@ exitUserMode:
     ldp     x29, x30, [x10, #0x50]
     ldr     x9,       [x10, #0x60]
     mov     sp, x9
+    ldp     d8,  d9,  [x10, #0x70]
+    ldp     d10, d11, [x10, #0x80]
+    ldp     d12, d13, [x10, #0x90]
+    ldp     d14, d15, [x10, #0xA0]
 
     /* Unmask IRQs before returning to normal EL1 execution */
     msr     daifclr, #2

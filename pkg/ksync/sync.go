@@ -1,34 +1,48 @@
-// Package ksync provides kernel synchronization primitives (IRQ-safe SpinLock)
-// and a Go-generic bounded IPC Channel[T] built on top of GoOS's scheduler.
+// Package ksync provides kernel synchronization primitives (IRQ-safe ARMv8
+// hardware SpinLock) and a Go-generic bounded IPC Channel[T] backed by real
+// scheduler wait-queue blocking.
 package ksync
 
 import (
+	"unsafe"
+
+	"github.com/JackFurton/operating-system-in-go/pkg/mm"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
 )
 
-// SpinLock provides IRQ-safe mutual exclusion on single-core preemptive EL1.
+// SpinLock provides IRQ-safe, SMP-safe mutual exclusion using ARMv8 ldaxr/stlxr.
 type SpinLock struct {
-	locked    bool
+	state     uint32
 	savedDAIF uint64
 }
 
-// Lock disables IRQs and acquires the lock.
+// Lock disables IRQs on the local core and acquires the hardware spinlock.
 func (s *SpinLock) Lock() {
-	state := psci.SaveAndDisableIRQs()
-	s.savedDAIF = state
-	s.locked = true
+	daif := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&s.state)
+	s.savedDAIF = daif
 }
 
-// Unlock releases the lock and restores the previous IRQ mask.
+// Unlock releases the hardware spinlock and restores the previous IRQ mask.
 func (s *SpinLock) Unlock() {
-	state := s.savedDAIF
-	s.locked = false
-	psci.RestoreIRQs(state)
+	daif := s.savedDAIF
+	mm.RawSpinUnlock(&s.state)
+	psci.RestoreIRQs(daif)
+}
+
+// SleepOn atomically releases the spinlock and blocks the calling task on waitKey
+// without a lost-wakeup window, then restores the saved IRQ mask upon wakeup.
+// Caller must hold s.Lock().
+func (s *SpinLock) SleepOn(waitKey uintptr) {
+	daif := s.savedDAIF
+	sched.BlockUnlock(waitKey, &s.state)
+	psci.RestoreIRQs(daif)
 }
 
 // Channel is a bounded FIFO ring-buffer IPC channel using Go generics.
-// Safe for concurrent producer/consumer kernel tasks under preemption.
+// Safe for concurrent producer/consumer kernel tasks under preemption and SMP;
+// blocked Send/Recv calls sleep on scheduler wait queues instead of spin-yielding.
 type Channel[T any] struct {
 	lock  SpinLock
 	buf   []T
@@ -47,6 +61,14 @@ func NewChannel[T any](capacity int) *Channel[T] {
 	}
 }
 
+func (c *Channel[T]) sendWaitKey() uintptr {
+	return uintptr(unsafe.Pointer(&c.head))
+}
+
+func (c *Channel[T]) recvWaitKey() uintptr {
+	return uintptr(unsafe.Pointer(&c.tail))
+}
+
 // TrySend attempts to enqueue val without blocking.
 func (c *Channel[T]) TrySend(val T) bool {
 	c.lock.Lock()
@@ -58,13 +80,23 @@ func (c *Channel[T]) TrySend(val T) bool {
 	c.head = (c.head + 1) % len(c.buf)
 	c.count++
 	c.lock.Unlock()
+	sched.WakeOne(c.recvWaitKey())
 	return true
 }
 
-// Send enqueues val, yielding to the scheduler if the channel is full.
+// Send enqueues val, blocking on the channel's wait queue if full.
 func (c *Channel[T]) Send(val T) {
-	for !c.TrySend(val) {
-		sched.Yield()
+	for {
+		c.lock.Lock()
+		if c.count < len(c.buf) {
+			c.buf[c.head] = val
+			c.head = (c.head + 1) % len(c.buf)
+			c.count++
+			c.lock.Unlock()
+			sched.WakeOne(c.recvWaitKey())
+			return
+		}
+		c.lock.SleepOn(c.sendWaitKey())
 	}
 }
 
@@ -80,16 +112,23 @@ func (c *Channel[T]) TryRecv() (T, bool) {
 	c.tail = (c.tail + 1) % len(c.buf)
 	c.count--
 	c.lock.Unlock()
+	sched.WakeOne(c.sendWaitKey())
 	return val, true
 }
 
-// Recv blocks (yielding to the scheduler) until a value arrives.
+// Recv blocks on the channel's wait queue until a value arrives.
 func (c *Channel[T]) Recv() T {
 	for {
-		if val, ok := c.TryRecv(); ok {
+		c.lock.Lock()
+		if c.count > 0 {
+			val := c.buf[c.tail]
+			c.tail = (c.tail + 1) % len(c.buf)
+			c.count--
+			c.lock.Unlock()
+			sched.WakeOne(c.sendWaitKey())
 			return val
 		}
-		sched.Yield()
+		c.lock.SleepOn(c.recvWaitKey())
 	}
 }
 
