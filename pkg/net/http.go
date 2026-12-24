@@ -604,16 +604,20 @@ func (s *Stack) buildHTTPResponse(req []byte) []byte {
 		if data, err := vfs.ReadFile(path); err == nil {
 			body = data
 		} else {
-			out := make([]byte, 0, 128+len(path))
-			out = append(out, "HTTP/1.0 404 Not Found\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n404 Not Found: "...)
+			out := make([]byte, 0, 160+len(path))
+			out = append(out, "HTTP/1.0 404 Not Found\r\nServer: GoOS/"...)
+			out = append(out, s.Version...)
+			out = append(out, "\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n404 Not Found: "...)
 			out = append(out, path...)
 			out = append(out, '\n')
 			return out
 		}
 	}
 
-	out := make([]byte, 0, 128+len(body))
-	out = append(out, "HTTP/1.0 200 OK\r\nContent-Type: "...)
+	out := make([]byte, 0, 160+len(body))
+	out = append(out, "HTTP/1.0 200 OK\r\nServer: GoOS/"...)
+	out = append(out, s.Version...)
+	out = append(out, "\r\nContent-Type: "...)
 	out = append(out, contentType...)
 	out = append(out, "\r\nContent-Length: "...)
 	out = appendU64(out, uint64(len(body)))

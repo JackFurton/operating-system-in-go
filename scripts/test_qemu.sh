@@ -2,7 +2,7 @@
 set -euo pipefail
 
 KERNEL="${1:-build/goos.elf}"
-TIMEOUT_SEC="${2:-45}"
+TIMEOUT_SEC="${2:-60}"
 
 if [[ ! -f "$KERNEL" ]]; then
   echo "ERROR: kernel ELF not found at $KERNEL"
@@ -96,7 +96,8 @@ if check_http:
             try:
                 with urllib.request.urlopen(url, timeout=3) as resp:
                     body = resp.read().decode("utf-8", errors="replace")
-                    http_results.append((path, resp.status, body))
+                    server_hdr = resp.headers.get("Server", "")
+                    http_results.append((path, resp.status, server_hdr, body))
                     ok = True
                     break
             except Exception:
@@ -118,10 +119,12 @@ for ln in lines:
     proc.stdin.flush()
     if ln.startswith("ping"):
         delay = 0.7
-    elif ln.startswith("proctest"):
-        delay = 0.85
+    elif ln.startswith("proctest") or ln.startswith("/bin/proctest"):
+        delay = 1.4
+    elif ln.startswith("/bin/ush") or ln.startswith("/bin/netcat") or "netcat " in ln or "/bin/ush " in ln:
+        delay = 0.55
     elif ln.startswith("curl") or ln.startswith("httpget") or ln.startswith("cores "):
-        delay = 0.45
+        delay = 0.5
     elif ln.startswith("nano ") or ln.startswith("edit --tui"):
         delay = 0.35
     else:
@@ -144,16 +147,16 @@ stop_httpd()
 
 with open(log_path, "wb") as f:
     f.write(out)
-    for path, status, body in http_results:
+    for path, status, server_hdr, body in http_results:
         if path == "/api/diagnostics":
-            f.write(f"\n[host-http] GET {path} -> HTTP {status} (bytes={len(body)})\n".encode("utf-8"))
+            f.write(f"\n[host-http] GET {path} -> HTTP {status} (server={server_hdr}, bytes={len(body)})\n".encode("utf-8"))
             if len(body) <= 2048:
                 print(f"[harness] ERROR: /api/diagnostics too small ({len(body)} bytes, expected >2048)", file=sys.stderr)
                 sys.exit(3)
             f.write(body.encode("utf-8"))
             f.write(b"\n")
         else:
-            f.write(f"\n[host-http] GET {path} -> HTTP {status}: {body.strip()}\n".encode("utf-8"))
+            f.write(f"\n[host-http] GET {path} -> HTTP {status} (server={server_hdr}): {body.strip()}\n".encode("utf-8"))
 
 if proc.returncode != 0:
     print(f"[harness] ERROR: QEMU exited with status {proc.returncode}", file=sys.stderr)
@@ -161,14 +164,18 @@ if proc.returncode != 0:
 PY
 }
 
-echo "[harness] === Session #1: Full GoOS Boot (SMP + Net+HTTP+DNS+Curl + EL0 POSIX + GoScript v2 + TUI + GoFS v2 + Shell + WM) ==="
+echo "[harness] === Session #1: Full GoOS v2.0.0 Boot (SMP + GoHeap + Loopback/Net/HTTP/DNS/Curl + EL0 POSIX/ush/netcat + GoScript v2 + TUI + GoFS v2 + Shell + WM) ==="
 LOG1="$TMPDIR_TEST/session1.log"
 run_session "$LOG1" "
 uname
+cat /proc/version
+meminfo
+cat /proc/meminfo
 cores bench
 cat /proc/cpuinfo
 ifconfig
 ping 10.0.2.2
+ping 127.0.0.1
 nslookup 10.0.2.2
 nslookup bad..host
 exec /bin/hello foo bar
@@ -184,7 +191,7 @@ print \"custom =\", x * 2
 :wq
 run /scripts/custom.gs
 mkdir /notes
-write /notes/hello.txt Hello from GoOS v1.0!
+write /notes/hello.txt Hello from GoOS v2.0!
 cat /notes/hello.txt
 export WAVE=wave1 && echo \"var=\$WAVE\"
 echo alpha > /notes/pipe.txt && echo beta >> /notes/pipe.txt && echo gamma >> /notes/pipe.txt
@@ -197,12 +204,20 @@ cp /notes/pipe.txt /notes/pipe_copy.txt && mv /notes/pipe_copy.txt /notes/pipe_m
 cat /notes/pipe_moved.txt | grep gamma
 curl http://10.0.2.2:__HOST_HTTP_PORT__/wave1 > /notes/curled.txt && cat /notes/curled.txt
 curl https://example.com
+curl http://127.0.0.1/ > /notes/lo_home.html && grep \"GoOS 2.0.0\" /notes/lo_home.html
+curl http://10.0.2.15/api/diagnostics > /notes/lo_diag.txt && echo -n \"lo_diag_\"\"bytes=\" && wc -c /notes/lo_diag.txt
+grep segment-line-31 /notes/lo_diag.txt
 uls /bin
 ucat /README.txt | uwc -l
 ucat /README.txt | uwc -l > /notes/uwc.txt && echo -n \"uwc_\"\"lines=\" && cat /notes/uwc.txt
 uls /bin | ugrep ucat
 sysinfo > /notes/sys.txt && cat /notes/sys.txt
-proctest
+/bin/ush -c \"cd /etc && pwd && ucat motd\"
+echo -n \"ush_\"\"pipe=\" && /bin/ush -c \"uls /bin | ugrep ush | uwc -l\"
+/bin/ush -c \"ucat /README.txt > /tmp/ush.txt && ucat /tmp/ush.txt\"
+/bin/netcat 127.0.0.1 80 \"GET /api/status HTTP/1.0\\r\\nHost: 127.0.0.1\\r\\n\\r\\n\"
+echo \"netcat_rc=\$?\"
+/bin/proctest
 echo \"proctest_rc=\$?\"
 httpget http://10.0.2.2:__HOST_HTTP_PORT__/wave1 > /notes/httpget.txt && echo -n \"httpget=\" && cat /notes/httpget.txt
 edit /scripts/wave2.gs
@@ -240,8 +255,13 @@ poweroff
 " 1
 cat "$LOG1"
 
-grep -q "Welcome to GoOS" "$LOG1"
-grep -q "GoOS 1.0.0 aarch64 EL1" "$LOG1"
+grep -q "Welcome to GoOS v2.0.0" "$LOG1"
+grep -q "GoOS 2.0.0 aarch64 EL1" "$LOG1"
+grep -q "GoOS 2.0.0 (AArch64 bare-metal, TinyGo)" "$LOG1"
+grep -q "GoHeap: go_heap_used=" "$LOG1"
+grep -q "go_heap_used: " "$LOG1"
+grep -q "go_heap_cap: " "$LOG1"
+grep -q "go_heap_chunks: " "$LOG1"
 grep -q "\[smp\]  4/4 Cortex-A53 cores online" "$LOG1"
 grep -q "\[smp\] Parallel primes < 100000 across 4 cores: count=9592" "$LOG1"
 grep -q "\[gui\].*virtio-tablet" "$LOG1"
@@ -274,11 +294,26 @@ PY
 
 grep -q "\[net\]  virtio-net" "$LOG1"
 grep -q "64 bytes from 10.0.2.2: icmp_seq=1" "$LOG1"
-grep -q '\[host-http\] GET /api/status -> HTTP 200: {"os":"GoOS","version":"1.0.0"' "$LOG1"
-grep -q '\[host-http\] GET /proc/version -> HTTP 200: GoOS 1.0.0' "$LOG1"
-grep -q '\[host-http\] GET /api/diagnostics -> HTTP 200' "$LOG1"
-grep -q "=== GoOS 1.0.0 Network & Kernel Diagnostics ===" "$LOG1"
+grep -q "64 bytes from 127.0.0.1: icmp_seq=1" "$LOG1"
+grep -q '\[host-http\] GET /api/status -> HTTP 200 (server=GoOS/2.0.0): {"os":"GoOS","version":"2.0.0"' "$LOG1"
+grep -q '\[host-http\] GET /proc/version -> HTTP 200 (server=GoOS/2.0.0): GoOS 2.0.0' "$LOG1"
+grep -q '\[host-http\] GET /api/diagnostics -> HTTP 200 (server=GoOS/2.0.0' "$LOG1"
+grep -q "=== GoOS 2.0.0 Network & Kernel Diagnostics ===" "$LOG1"
 grep -q "segment-line-31:" "$LOG1"
+grep -q "<title>GoOS 2.0.0</title>" "$LOG1"
+grep -q "<h1>GoOS 2.0.0 (AArch64 Bare-Metal)</h1>" "$LOG1"
+python3 - "$LOG1" <<'PY'
+import re, sys
+text = open(sys.argv[1], "r", errors="replace").read()
+m = re.search(r"lo_diag_bytes=\s*(\d+)", text)
+if not m:
+    print("[harness] ERROR: lo_diag_bytes not found in log", file=sys.stderr)
+    sys.exit(9)
+nbytes = int(m.group(1))
+if nbytes <= 3900:
+    print(f"[harness] ERROR: loopback /api/diagnostics too small ({nbytes} bytes, expected >3900)", file=sys.stderr)
+    sys.exit(10)
+PY
 grep -q "Address: 10.0.2.2" "$LOG1"
 grep -q "nslookup: bad..host: DNS resolution failed" "$LOG1"
 grep -q "\[el0:/bin/hello\] Hello from unprivileged EL0 userspace!" "$LOG1"
@@ -291,7 +326,7 @@ grep -q "\[el0-fault\] Killed user process: EC=0x24" "$LOG1"
 grep -q $'^38\r$' "$LOG1"
 grep -q "Total sum = 88" "$LOG1"
 grep -q "custom = 42" "$LOG1"
-grep -q "Hello from GoOS v1.0!" "$LOG1"
+grep -q "Hello from GoOS v2.0!" "$LOG1"
 grep -q $'^var=wave1\r$' "$LOG1"
 grep -q $'^beta\r$' "$LOG1"
 grep -q $'^3\r$' "$LOG1"
@@ -305,12 +340,21 @@ grep -q $'^gamma\r$' "$LOG1"
 grep -q "GoOS-Wave1-Curl-OK" "$LOG1"
 grep -q "unsupported URL scheme" "$LOG1"
 
-# Wave 2 EL0 POSIX utilities & pipes assertions
+# Wave 2 & Wave 3 EL0 POSIX utilities, /bin/ush, /bin/netcat & pipes assertions
 grep -q "FILE.*proctest" "$LOG1"
 grep -q "FILE.*ucat" "$LOG1"
+grep -q "FILE.*ush" "$LOG1"
+grep -q "FILE.*netcat" "$LOG1"
 grep -q $'^uwc_lines=3\r$' "$LOG1"
 grep -q "=== GoOS EL0 System Information ===" "$LOG1"
 grep -q -- "--- SMP CPU Info (/proc/cpuinfo) ---" "$LOG1"
+grep -q $'^/etc\r$' "$LOG1"
+grep -q "GoOS AArch64: Bare-Metal Operating System in Go" "$LOG1"
+grep -q $'^ush_pipe=1\r$' "$LOG1"
+grep -q "This file lives on a real VirtIO block disk formatted with GoFS v2." "$LOG1"
+grep -q "Server: GoOS/2.0.0" "$LOG1"
+grep -q '{"os":"GoOS","version":"2.0.0"' "$LOG1"
+grep -q $'^netcat_rc=0\r$' "$LOG1"
 grep -q "\[proctest\] ALL TESTS PASSED" "$LOG1"
 grep -q $'^proctest_rc=0\r$' "$LOG1"
 grep -q "httpget=GoOS-Wave1-Curl-OK" "$LOG1"
@@ -343,11 +387,11 @@ poweroff
 cat "$LOG2"
 
 grep -q "GoFS mounted existing persistent volume" "$LOG2"
-grep -q "Hello from GoOS v1.0!" "$LOG2"
+grep -q "Hello from GoOS v2.0!" "$LOG2"
 grep -q $'^3\r$' "$LOG2"
 grep -q "GoOS-Wave1-Curl-OK" "$LOG2"
 grep -q $'^nano_tui_saved\r$' "$LOG2"
 grep -q "GS2_concat_alpha_720_22_argc2" "$LOG2"
 grep -q "custom = 42" "$LOG2"
 
-echo "[harness] SUCCESS: All GoOS v1.0.0 Wave 2 full-stack assertions passed!"
+echo "[harness] SUCCESS: All GoOS v2.0.0 Wave 3 full-stack assertions passed!"

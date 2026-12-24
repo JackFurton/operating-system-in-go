@@ -29,7 +29,7 @@ import (
 
 const (
 	osName    = "GoOS"
-	osVersion = "1.0.0"
+	osVersion = "2.0.0"
 )
 
 var consoleLock ksync.SpinLock

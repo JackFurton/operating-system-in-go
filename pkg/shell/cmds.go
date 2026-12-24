@@ -264,11 +264,14 @@ func (s *Shell) cmdUptime(io *cmdIO) int {
 func (s *Shell) cmdMeminfo(io *cmdIO) int {
 	pm := mm.Stats()
 	hp := mm.GetHeapStats()
-	io.printf("PMM  : total=%u KiB (%u pages) | used=%u KiB | free=%u KiB\n",
+	goUsed, goCap, goChunks := mm.GoHeapStats()
+	io.printf("PMM   : total=%u KiB (%u pages) | used=%u KiB | free=%u KiB\n",
 		pm.TotalPages*4, pm.TotalPages, pm.UsedPages*4, pm.FreePages*4)
-	io.printf("Heap : total=%u KiB | used=%u B | free=%u B | blocks=%u (allocs=%u frees=%u)\n",
+	io.printf("Heap  : total=%u KiB | used=%u B | free=%u B | blocks=%u (allocs=%u frees=%u)\n",
 		hp.TotalBytes/1024, hp.UsedBytes, hp.FreeBytes, hp.BlockCount, hp.AllocCount, hp.FreeCount)
-	io.printf("MMU  : enabled=%t | TTBR0_EL1=%p\n", mm.MMUEnabled(), mm.RootTableAddr())
+	io.printf("GoHeap: go_heap_used=%u B (%u KiB) | go_heap_cap=%u B (%u KiB) | go_heap_chunks=%u\n",
+		goUsed, goUsed/1024, goCap, goCap/1024, goChunks)
+	io.printf("MMU   : enabled=%t | TTBR0_EL1=%p\n", mm.MMUEnabled(), mm.RootTableAddr())
 	return 0
 }
 

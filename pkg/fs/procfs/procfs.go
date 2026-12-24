@@ -81,6 +81,7 @@ func (p *FS) generate(name string) ([]byte, bool) {
 	case "meminfo":
 		pm := mm.Stats()
 		hp := mm.GetHeapStats()
+		goUsed, goCap, goChunks := mm.GoHeapStats()
 		mmuStr := "off"
 		if mm.MMUEnabled() {
 			mmuStr = "on"
@@ -91,6 +92,9 @@ func (p *FS) generate(name string) ([]byte, bool) {
 			"heap_total_bytes: " + u64Str(hp.TotalBytes) + "\n" +
 			"heap_used_bytes: " + u64Str(hp.UsedBytes) + "\n" +
 			"heap_free_bytes: " + u64Str(hp.FreeBytes) + "\n" +
+			"go_heap_used: " + u64Str(goUsed) + "\n" +
+			"go_heap_cap: " + u64Str(goCap) + "\n" +
+			"go_heap_chunks: " + u64Str(goChunks) + "\n" +
 			"mmu: " + mmuStr + "\n"
 		return []byte(s), true
 	case "tasks":

@@ -35,19 +35,55 @@ cmd = [
     "-kernel", kernel,
 ]
 proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+def qmp_cmd(sock, payload):
+    sock.sendall((json.dumps(payload) + "\n").encode("utf-8"))
+    time.sleep(0.05)
+    try:
+        sock.recv(4096)
+    except Exception:
+        pass
+
+def send_keys(sock, qcodes, delay=0.06):
+    keys = [{"type": "qcode", "data": kc} for kc in qcodes]
+    qmp_cmd(sock, {"execute": "send-key", "arguments": {"keys": keys}})
+    time.sleep(delay)
+
+CHAR_TO_QCODE = {
+    ":": ["shift", "semicolon"],
+    "/": ["slash"],
+    ".": ["dot"],
+    "-": ["minus"],
+    "_": ["shift", "minus"],
+}
+
+def type_text(sock, text):
+    for ch in text:
+        if ch in CHAR_TO_QCODE:
+            send_keys(sock, CHAR_TO_QCODE[ch], delay=0.04)
+        else:
+            send_keys(sock, [ch], delay=0.04)
+
 try:
-    # Wait for QMP socket & desktop animation to render several frames
-    time.sleep(1.5)
+    # Wait for QMP socket, 4-core SMP boot, network stack, and desktop init
+    time.sleep(1.8)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(2.0)
     s.connect(sock_path)
     s.recv(4096)
-    s.sendall(b'{"execute":"qmp_capabilities"}\n')
-    s.recv(4096)
-    req = json.dumps({"execute": "screendump", "arguments": {"filename": ppm_path}}) + "\n"
-    s.sendall(req.encode("utf-8"))
+    qmp_cmd(s, {"execute": "qmp_capabilities"})
+
+    # Open 7:Web Browser (Alt+7) alongside System Monitor & Terminal,
+    # then navigate to http://127.0.0.1/ over the live loopback TCP/IP stack.
+    send_keys(s, ["alt", "7"], delay=0.4)
+    send_keys(s, ["l"], delay=0.15)
+    send_keys(s, ["ctrl", "u"], delay=0.15)
+    type_text(s, "http://127.0.0.1/")
+    send_keys(s, ["ret"], delay=1.2)
+
+    qmp_cmd(s, {"execute": "screendump", "arguments": {"filename": ppm_path}})
     time.sleep(0.3)
-    s.recv(4096)
-    s.sendall(b'{"execute":"quit"}\n')
+    qmp_cmd(s, {"execute": "quit"})
     s.close()
     proc.wait(timeout=5)
 finally:
