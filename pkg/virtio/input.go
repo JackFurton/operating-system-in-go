@@ -3,6 +3,7 @@ package virtio
 import (
 	"unsafe"
 
+	"github.com/JackFurton/operating-system-in-go/pkg/ksync"
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 )
@@ -58,6 +59,9 @@ const (
 	BtnLeft   uint8 = 1 << 0
 	BtnRight  uint8 = 1 << 1
 	BtnMiddle uint8 = 1 << 2
+
+	// Upper bound on VirtIO input ring events drained per poll call to prevent livelock.
+	maxInputDrain = 64
 )
 
 type virtioInputEvent struct {
@@ -87,8 +91,9 @@ type inputSubDev struct {
 // InputDevice drives VirtIO MMIO keyboard (`virtio-keyboard-device`) and
 // optional pointer/tablet (`virtio-tablet-device` / `virtio-mouse-device`).
 type InputDevice struct {
-	kbd *inputSubDev
-	ptr *inputSubDev
+	lock ksync.SpinLock
+	kbd  *inputSubDev
+	ptr  *inputSubDev
 
 	// Keyboard modifier tracking.
 	shiftL bool
@@ -186,7 +191,7 @@ func queryAbsInfo(t *Transport, axis byte) (minVal, maxVal uint32, ok bool) {
 	minVal = t.ReadConfig32(8)
 	maxVal = t.ReadConfig32(12)
 	if maxVal <= minVal {
-		maxVal = 32767
+		return 0, 32767, false
 	}
 	return minVal, maxVal, true
 }
@@ -334,6 +339,7 @@ func (d *InputDevice) SetPointerBounds(width, height int) {
 	if d == nil || width <= 0 || height <= 0 {
 		return
 	}
+	d.lock.Lock()
 	d.screenW = width
 	d.screenH = height
 	if d.ptrX >= width {
@@ -342,6 +348,7 @@ func (d *InputDevice) SetPointerBounds(width, height int) {
 	if d.ptrY >= height {
 		d.ptrY = height - 1
 	}
+	d.lock.Unlock()
 }
 
 // Modifiers returns the current Shift/Ctrl/Alt bitmask.
@@ -349,6 +356,7 @@ func (d *InputDevice) Modifiers() uint8 {
 	if d == nil {
 		return 0
 	}
+	d.lock.Lock()
 	var m uint8
 	if d.shiftL || d.shiftR {
 		m |= ModShift
@@ -359,6 +367,7 @@ func (d *InputDevice) Modifiers() uint8 {
 	if d.altL || d.altR {
 		m |= ModAlt
 	}
+	d.lock.Unlock()
 	return m
 }
 
@@ -367,12 +376,15 @@ func (d *InputDevice) PointerState() PointerData {
 	if d == nil {
 		return PointerData{X: 395, Y: 268}
 	}
-	return PointerData{
+	d.lock.Lock()
+	out := PointerData{
 		X:       d.ptrX,
 		Y:       d.ptrY,
 		Buttons: d.ptrButtons,
 		Present: d.ptr != nil,
 	}
+	d.lock.Unlock()
+	return out
 }
 
 func scaleAbs(val, minV, maxV uint32, screenDim int) int {
@@ -401,6 +413,9 @@ func (d *InputDevice) PollPointer() (PointerData, bool) {
 		return d.PointerState(), false
 	}
 
+	d.lock.Lock()
+	defer d.lock.Unlock()
+
 	sub := d.ptr
 	q := sub.queue
 	changed := false
@@ -409,11 +424,14 @@ func (d *InputDevice) PollPointer() (PointerData, bool) {
 	wheel := 0
 	hadBtnEdge := false
 
-	for q.LastUsedIdx != q.UsedIdxVolatile() {
+	for drained := 0; drained < maxInputDrain && q.LastUsedIdx != q.UsedIdxVolatile(); drained++ {
 		elem := q.Used.Ring[q.LastUsedIdx%q.Size]
 		descIdx := uint16(elem.ID)
-		ev := sub.events[descIdx]
 		q.LastUsedIdx++
+		if descIdx >= q.Size {
+			continue
+		}
+		ev := sub.events[descIdx]
 
 		// Recycle descriptor back to QEMU immediately.
 		q.PushAvail(descIdx)
@@ -525,13 +543,19 @@ func (d *InputDevice) TryReadKey() (int, bool) {
 	if d == nil || d.kbd == nil {
 		return KeyNone, false
 	}
+	d.lock.Lock()
+	defer d.lock.Unlock()
+
 	sub := d.kbd
 	q := sub.queue
-	for q.LastUsedIdx != q.UsedIdxVolatile() {
+	for drained := 0; drained < maxInputDrain && q.LastUsedIdx != q.UsedIdxVolatile(); drained++ {
 		elem := q.Used.Ring[q.LastUsedIdx%q.Size]
 		descIdx := uint16(elem.ID)
-		ev := sub.events[descIdx]
 		q.LastUsedIdx++
+		if descIdx >= q.Size {
+			continue
+		}
+		ev := sub.events[descIdx]
 
 		// Recycle descriptor back to QEMU immediately.
 		q.PushAvail(descIdx)

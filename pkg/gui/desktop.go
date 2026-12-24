@@ -7,6 +7,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/fb"
 	"github.com/JackFurton/operating-system-in-go/pkg/gfx"
 	"github.com/JackFurton/operating-system-in-go/pkg/kfmt"
+	"github.com/JackFurton/operating-system-in-go/pkg/ksync"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/sched"
 	"github.com/JackFurton/operating-system-in-go/pkg/term"
@@ -24,6 +25,13 @@ type Desktop struct {
 	Version     string
 	frameCount  uint64
 	serialFocus bool
+
+	// Cross-task serial-to-desktop key queue (RunInteractiveSerial on shell -> RunDaemon on desktop).
+	serialLock     ksync.SpinLock
+	serialKeys     [64]int
+	serialHead     int
+	serialTail     int
+	serialFocusReq bool
 
 	// Window manager state.
 	wins       [numApps]Window
@@ -222,6 +230,9 @@ func (d *Desktop) RunDaemon() {
 	d.lastBlinkMs = now
 
 	for {
+		// 0. Drain cross-task serial key queue from RunInteractiveSerial() (desktop is sole WM mutator).
+		d.drainSerialQueue()
+
 		// 1. Drain VirtIO keyboard events.
 		if d.Keyboard != nil {
 			for {
@@ -297,14 +308,47 @@ func (d *Desktop) RunDaemon() {
 	}
 }
 
+func (d *Desktop) enqueueSerialKey(k int) {
+	d.serialLock.Lock()
+	next := (d.serialHead + 1) % len(d.serialKeys)
+	if next != d.serialTail {
+		d.serialKeys[d.serialHead] = k
+		d.serialHead = next
+	}
+	d.serialLock.Unlock()
+}
+
+func (d *Desktop) drainSerialQueue() {
+	for {
+		d.serialLock.Lock()
+		if d.serialFocusReq {
+			d.serialFocusReq = false
+			d.serialLock.Unlock()
+			if d.focusedWin == appTerm {
+				d.focusWindow(appSysMon)
+			}
+			continue
+		}
+		if d.serialHead == d.serialTail {
+			d.serialLock.Unlock()
+			return
+		}
+		k := d.serialKeys[d.serialTail]
+		d.serialTail = (d.serialTail + 1) % len(d.serialKeys)
+		d.serialLock.Unlock()
+		d.handleKey(k, 0)
+	}
+}
+
 // RunInteractiveSerial captures serial console keys for the GUI (invoked by `gui` command).
 // Pressing 'q' or Esc returns serial control back to the shell.
+// All key events are forwarded via serialLock + ring buffer so RunDaemon remains the sole WM mutator.
 func (d *Desktop) RunInteractiveSerial() {
+	d.serialLock.Lock()
 	d.serialFocus = true
-	// In serial-attached mode, focus System Monitor so 1-5 shortcuts work immediately.
-	if d.focusedWin == appTerm {
-		d.focusWindow(appSysMon)
-	}
+	d.serialFocusReq = true
+	d.serialLock.Unlock()
+
 	kfmt.Println("[gui] Serial keyboard attached to GoOS Window Manager.")
 	kfmt.Println("[gui] Keys: 1-5 open/focus apps, Tab cycle window, WASD/arrows in Snake, Q/Esc exit.")
 	for {
@@ -322,22 +366,24 @@ func (d *Desktop) RunInteractiveSerial() {
 				if next2, ok2 := uart.TryReadChar(); ok2 {
 					switch next2 {
 					case 'A':
-						d.handleKey(virtio.KeyUp, 0)
+						d.enqueueSerialKey(virtio.KeyUp)
 					case 'B':
-						d.handleKey(virtio.KeyDown, 0)
+						d.enqueueSerialKey(virtio.KeyDown)
 					case 'C':
-						d.handleKey(virtio.KeyRight, 0)
+						d.enqueueSerialKey(virtio.KeyRight)
 					case 'D':
-						d.handleKey(virtio.KeyLeft, 0)
+						d.enqueueSerialKey(virtio.KeyLeft)
 					}
 					continue
 				}
 			}
 			break
 		}
-		d.handleKey(int(c), 0)
+		d.enqueueSerialKey(int(c))
 	}
+	d.serialLock.Lock()
 	d.serialFocus = false
+	d.serialLock.Unlock()
 	kfmt.Println("[gui] Returned to GoOS shell (desktop remains live in QEMU window).")
 }
 
@@ -369,8 +415,8 @@ func (d *Desktop) handlePointer(ps virtio.PointerData) {
 			}
 		}
 
-		// Handle active titlebar drag-to-move.
-		if d.dragWin >= 0 && ps.Buttons&virtio.BtnLeft != 0 {
+		// Handle active titlebar drag-to-move (including final motion coalesced with button release).
+		if d.dragWin >= 0 && (ps.Buttons&virtio.BtnLeft != 0 || ps.Released&virtio.BtnLeft != 0) {
 			w := &d.wins[d.dragWin]
 			d.markDirtyWindow(d.dragWin)
 			nx := d.ptrX - d.dragOffX
