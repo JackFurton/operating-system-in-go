@@ -27,6 +27,14 @@ readMIDR:
     mrs     x0, midr_el1
     ret
 
+/* uint64 readCoreID(void) -> Current CPU Affinity 0 (0..3 on QEMU virt -smp 4) */
+.global readCoreID
+.type readCoreID, %function
+readCoreID:
+    mrs     x0, mpidr_el1
+    and     x0, x0, #0xff
+    ret
+
 /* uint64 armGetSystemTick(void) -> Architectural counter CNTPCT_EL0 */
 .global armGetSystemTick
 .type armGetSystemTick, %function

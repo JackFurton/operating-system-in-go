@@ -9,6 +9,7 @@ import (
 	"github.com/JackFurton/operating-system-in-go/pkg/gic"
 	"github.com/JackFurton/operating-system-in-go/pkg/gui"
 	"github.com/JackFurton/operating-system-in-go/pkg/kfmt"
+	"github.com/JackFurton/operating-system-in-go/pkg/ksync"
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
 	"github.com/JackFurton/operating-system-in-go/pkg/net"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
@@ -30,6 +31,8 @@ const (
 	osName    = "GoOS"
 	osVersion = "1.0.0"
 )
+
+var consoleLock ksync.SpinLock
 
 func main() {
 	uart.Init()
@@ -67,28 +70,38 @@ func main() {
 	uart.EnableRXInterrupt()
 	gic.EnableIRQ(gic.IRQUART0)
 
-	// M3: PMM, Kernel Heap (4 MiB), AArch64 MMU.
+	// M3: PMM, Kernel Heap (4 MiB), AArch64 MMU, SMP-safe Go Runtime Allocator.
 	mm.InitPMM(pmmStart, ramEnd)
 	mm.InitHeap(1024)
 	mm.InitMMU(ramStart, ramEnd)
+	smpAllocOK := initSMPAllocator()
 
-	// M4: Preemptive Scheduler.
+	// Upgrade console sink to SMP-safe spinlocked output before waking secondary cores.
+	kfmt.Sink = func(c byte) {
+		consoleLock.Lock()
+		uart.PutChar(c)
+		term.WriteChar(c)
+		consoleLock.Unlock()
+	}
+
+	// M4: 4-Core SMP Preemptive Scheduler.
 	sched.Init()
 	psci.EnableIRQs()
 
-	kfmt.Printf("[mm]   PMM=%u MiB | Heap=%u KiB | MMU=%t\n",
-		(mm.Stats().TotalPages*4)/1024, mm.GetHeapStats().TotalBytes/1024, mm.MMUEnabled())
+	kfmt.Printf("[mm]   PMM=%u MiB | Heap=%u KiB | MMU=%t | SMPAlloc=%t\n",
+		(mm.Stats().TotalPages*4)/1024, mm.GetHeapStats().TotalBytes/1024, mm.MMUEnabled(), smpAllocOK)
 
-	// M11: Wake secondary Cortex-A53 cores via ARM PSCI CPU_ON.
+	// M11: Wake secondary Cortex-A53 cores via ARM PSCI CPU_ON into the SMP scheduler.
 	onlineCores := smp.Init()
-	kfmt.Printf("[smp]  %d/%d Cortex-A53 cores online (PSCI CPU_ON, shared MMU)\n", onlineCores, smp.MaxCores)
+	kfmt.Printf("[smp]  %d/%d Cortex-A53 cores online (PSCI CPU_ON, shared MMU, SMP sched)\n", onlineCores, smp.MaxCores)
 
 	// M5: VirtIO Block Device + GoFS + /proc VFS.
 	var store vfs.BlockStore
 	if blk, ok := virtio.InitBlock(); ok {
+		blk.Transport().EnableIRQ(nil)
 		store = blk
-		kfmt.Printf("[virtio] Block device slot=%d sectors=%u (%u KiB)\n",
-			blk.Slot(), blk.Sectors(), blk.CapacityBytes()/1024)
+		kfmt.Printf("[virtio] Block device slot=%d irq=%u sectors=%u (%u KiB)\n",
+			blk.Slot(), blk.Transport().IRQ, blk.Sectors(), blk.CapacityBytes()/1024)
 	} else {
 		store = gofs.NewRamDisk(512)
 		kfmt.Println("[virtio] No VirtIO block device found; using 256 KiB RAM disk")
@@ -117,10 +130,11 @@ func main() {
 
 	// M10: VirtIO-Net + pure-Go Ethernet/ARP/IPv4/ICMP/TCP + HTTP server on :80.
 	if nic, ok := virtio.InitNet(); ok {
+		nic.Transport().EnableIRQ(nil)
 		netStack := net.Init(nic, osVersion)
 		mac := nic.MAC()
-		kfmt.Printf("[net]  virtio-net slot=%d mac=%02x:%02x:%02x:%02x:%02x:%02x ip=10.0.2.15 http=:80\n",
-			nic.Slot(), mac[0], mac[1], mac[2], mac[3], mac[4], mac[5])
+		kfmt.Printf("[net]  virtio-net slot=%d irq=%u mac=%02x:%02x:%02x:%02x:%02x:%02x ip=10.0.2.15 http=:80\n",
+			nic.Slot(), nic.Transport().IRQ, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5])
 		sched.Spawn("netd", netStack.RunDaemon)
 	}
 
@@ -152,7 +166,10 @@ func main() {
 		kfmt.Println("[gui]  No ramfb device detected (headless serial mode)")
 	}
 
-	sched.Spawn("shell", sh.Run)
+	// Pin shell to Core 0 so its uart.TryReadChar() local IRQ masking stays
+	// mutually exclusive with PL011 UART0 RX IRQ (SPI 33 routed to Core 0).
+	// All daemons, pipelines, EL0 user processes, and SMP workers run across all 4 cores.
+	sched.SpawnOnCPU("shell", sh.Run, 0)
 
 	// Boot task sleeps cleanly while shell, desktop, and daemons run.
 	for {

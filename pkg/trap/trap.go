@@ -3,6 +3,7 @@
 package trap
 
 import (
+	"runtime/volatile"
 	"unsafe"
 
 	"github.com/JackFurton/operating-system-in-go/pkg/gic"
@@ -24,11 +25,25 @@ var exceptionVectorsSymbol [0]byte
 //export setVBAR
 func setVBAR(addr uintptr)
 
-const maxIRQHandlers = 128
+//export readCoreID
+func readCoreID() uint64
+
+//export hwSpinLock
+func hwSpinLock(lock *uint32)
+
+//export hwSpinUnlock
+func hwSpinUnlock(lock *uint32)
+
+const (
+	maxIRQHandlers = 128
+	maxTrapCPUs    = 4
+)
 
 var (
 	irqHandlers      [maxIRQHandlers]func()
-	irqCount         uint64
+	coreIRQCount     [maxTrapCPUs]uint64
+	trapLock         uint32
+	panicLock        uint32
 	postIRQHook      func()
 	lowerSyncHandler func(frame *TrapFrame, esr uint64, far uint64)
 	lowerIRQRetHook  func()
@@ -39,15 +54,26 @@ func Init() {
 	setVBAR(uintptr(unsafe.Pointer(&exceptionVectorsSymbol)))
 }
 
-// RegisterIRQ binds a Go callback to a GIC interrupt number.
+// RegisterIRQ binds a Go callback to a GIC interrupt number (SGI, PPI, or SPI).
 func RegisterIRQ(irq uint32, fn func()) {
-	if int(irq) < maxIRQHandlers {
-		irqHandlers[irq] = fn
+	if int(irq) >= maxIRQHandlers {
+		return
 	}
+	state := psci.SaveAndDisableIRQs()
+	hwSpinLock(&trapLock)
+	irqHandlers[irq] = fn
+	psci.DSB()
+	hwSpinUnlock(&trapLock)
+	psci.RestoreIRQs(state)
+}
+
+// UnregisterIRQ removes any Go callback bound to the given GIC interrupt number.
+func UnregisterIRQ(irq uint32) {
+	RegisterIRQ(irq, nil)
 }
 
 // SetPostIRQHook registers a callback invoked right after EOI (used by the
-// preemptive scheduler in Milestone 4 to switch tasks safely after EOI).
+// preemptive scheduler to switch tasks safely after EOI).
 func SetPostIRQHook(fn func()) {
 	postIRQHook = fn
 }
@@ -76,9 +102,21 @@ func goosHandleLowerSync(frame *TrapFrame, esr uint64, far uint64) {
 	goosHandleSync(frame, esr, far)
 }
 
-// TotalIRQs returns the number of hardware IRQs handled since boot.
+// TotalIRQs returns the total number of hardware IRQs handled across all cores since boot.
 func TotalIRQs() uint64 {
-	return irqCount
+	var total uint64
+	for i := 0; i < maxTrapCPUs; i++ {
+		total += (*volatile.Register64)(unsafe.Pointer(&coreIRQCount[i])).Get()
+	}
+	return total
+}
+
+// CoreIRQs returns the number of hardware IRQs handled by coreID (0..3).
+func CoreIRQs(coreID int) uint64 {
+	if coreID < 0 || coreID >= maxTrapCPUs {
+		return 0
+	}
+	return (*volatile.Register64)(unsafe.Pointer(&coreIRQCount[coreID])).Get()
 }
 
 //export goosHandleIRQ
@@ -90,12 +128,19 @@ func goosHandleIRQ(frame *TrapFrame) {
 		return
 	}
 
-	irqCount++
-	if int(irqID) < maxIRQHandlers && irqHandlers[irqID] != nil {
-		irqHandlers[irqID]()
+	cid := readCoreID()
+	if cid < maxTrapCPUs {
+		r := (*volatile.Register64)(unsafe.Pointer(&coreIRQCount[cid]))
+		r.Set(r.Get() + 1)
+	}
+	if int(irqID) < maxIRQHandlers {
+		if fn := irqHandlers[irqID]; fn != nil {
+			fn()
+		}
 	}
 
 	// Signal End-Of-Interrupt BEFORE any potential context switch in postIRQHook!
+	// Pass raw iar so SGI source CPUID bits [12:10] are preserved for GICv2.
 	gic.EndOfInterrupt(iar)
 
 	if postIRQHook != nil {
@@ -110,11 +155,13 @@ func goosHandleIRQ(frame *TrapFrame) {
 
 //export goosHandleSync
 func goosHandleSync(frame *TrapFrame, esr uint64, far uint64) {
+	hwSpinLock(&panicLock)
 	ec := (esr >> 26) & 0x3F
 	iss := esr & 0x1FFFFFF
 
 	kfmt.Println("")
 	kfmt.Println("================ KERNEL PANIC (SYNC EXCEPTION) ================")
+	kfmt.Printf("  CPU : %u\n", readCoreID())
 	kfmt.Printf("  EC  : 0x%02x (%s)\n", ec, decodeEC(ec))
 	kfmt.Printf("  ESR : %p (ISS=0x%x)\n", esr, iss)
 	kfmt.Printf("  ELR : %p\n", frame.ELR)
@@ -125,19 +172,23 @@ func goosHandleSync(frame *TrapFrame, esr uint64, far uint64) {
 	kfmt.Printf("  X29 : %p  X30 : %p\n", frame.X[29], frame.X[30])
 	kfmt.Println("===============================================================")
 	uart.Flush()
+	hwSpinUnlock(&panicLock)
 	psci.Shutdown()
 }
 
 //export goosHandleUnhandled
 func goosHandleUnhandled(kind uint64, esr uint64, elr uint64, far uint64) {
+	hwSpinLock(&panicLock)
 	kfmt.Println("")
 	kfmt.Println("=============== KERNEL PANIC (UNHANDLED VECTOR) ===============")
+	kfmt.Printf("  CPU    : %u\n", readCoreID())
 	kfmt.Printf("  Vector : %u\n", kind)
 	kfmt.Printf("  ESR    : %p\n", esr)
 	kfmt.Printf("  ELR    : %p\n", elr)
 	kfmt.Printf("  FAR    : %p\n", far)
 	kfmt.Println("===============================================================")
 	uart.Flush()
+	hwSpinUnlock(&panicLock)
 	psci.Shutdown()
 }
 

@@ -106,6 +106,122 @@ cpuWFE:
     wfe
     ret
 
+/* uintptr getAllocProbeAddr(void) -> returns runtime address of goosAllocProbe */
+.global getAllocProbeAddr
+.type getAllocProbeAddr, %function
+getAllocProbeAddr:
+    adrp    x0, goosAllocProbe
+    add     x0, x0, :lo12:goosAllocProbe
+    ret
+
+/*
+ * smpRuntimeAlloc(size uintptr, layout unsafe.Pointer) unsafe.Pointer
+ *
+ * SMP-safe, IRQ-safe drop-in replacement for TinyGo's leaking-GC runtime.alloc.
+ * Patched onto runtime.alloc's entry point during single-core early boot before
+ * secondary cores or IRQs start. Serializes heapptr / gcTotalAlloc / gcMallocs
+ * updates with an ARMv8 ldaxr/stlxr hardware spinlock while zeroing the newly
+ * allocated block outside the lock with IRQs restored for full 4-core parallelism.
+ */
+.global smpRuntimeAlloc
+.type smpRuntimeAlloc, %function
+smpRuntimeAlloc:
+    stp     x29, x30, [sp, #-48]!
+    mov     x29, sp
+    stp     x19, x20, [sp, #16]
+    stp     x21, x22, [sp, #32]
+
+    /* x19 = alignUp(size, 16) with overflow check */
+    adds    x19, x0, #15
+    b.hs    .Lsmp_alloc_oom_unlocked
+    and     x19, x19, #~15
+
+    /* Save DAIF in x20 and mask IRQs to prevent same-core IRQ re-entrancy deadlock */
+    mrs     x20, daif
+    msr     daifset, #2
+    isb
+
+    /* Acquire ARMv8 hardware spinlock: smpGoAllocLock */
+    adrp    x21, smpGoAllocLock
+    add     x21, x21, :lo12:smpGoAllocLock
+    mov     w2, #1
+1:
+    ldaxr   w1, [x21]
+    cbnz    w1, 2f
+    stlxr   w3, w2, [x21]
+    cbnz    w3, 1b
+    b       3f
+2:
+    clrex
+    wfe
+    b       1b
+
+3:
+    adrp    x9, smpAllocMeta
+    add     x9, x9, :lo12:smpAllocMeta
+    ldr     x10, [x9, #0]           /* &runtime.heapptr */
+    ldr     x11, [x9, #8]           /* &runtime.heapEnd */
+    ldr     x12, [x9, #16]          /* &runtime.gcTotalAlloc */
+    ldr     x13, [x9, #24]          /* &runtime.gcMallocs */
+
+    ldr     x22, [x10]              /* addr = heapptr */
+    adds    x8, x22, x19            /* new_heapptr = addr + alignedSize */
+    b.hs    .Lsmp_alloc_oom_locked
+
+    ldr     x14, [x11]              /* heapEnd */
+    cmp     x8, x14
+    b.hi    .Lsmp_alloc_oom_locked
+
+    str     x8, [x10]               /* runtime.heapptr = new_heapptr */
+
+    ldr     x14, [x12]
+    add     x14, x14, x19
+    str     x14, [x12]              /* runtime.gcTotalAlloc += alignedSize */
+
+    ldr     x14, [x13]
+    add     x14, x14, #1
+    str     x14, [x13]              /* runtime.gcMallocs++ */
+
+    ldr     x14, [x9, #32]          /* smpAllocCalls++ */
+    add     x14, x14, #1
+    str     x14, [x9, #32]
+
+    /* Release spinlock and restore IRQs before zeroing memory */
+    stlr    wzr, [x21]
+    dsb     ish
+    sev
+    msr     daif, x20
+    isb
+
+    /* Zero [x22, x22 + x19) in 16-byte chunks outside lock */
+    cbz     x19, .Lsmp_alloc_done
+    mov     x0, x22
+    mov     x1, x19
+.Lsmp_alloc_zero:
+    stp     xzr, xzr, [x0], #16
+    subs    x1, x1, #16
+    b.ne    .Lsmp_alloc_zero
+
+.Lsmp_alloc_done:
+    mov     x0, x22
+    ldp     x21, x22, [sp, #32]
+    ldp     x19, x20, [sp, #16]
+    ldp     x29, x30, [sp], #48
+    ret
+
+.Lsmp_alloc_oom_locked:
+    stlr    wzr, [x21]
+    dsb     ish
+    sev
+    msr     daif, x20
+    isb
+.Lsmp_alloc_oom_unlocked:
+    mov     x0, x19
+    bl      goosAllocOOM
+4:
+    wfe
+    b       4b
+
 .section .bss
 .align 8
 .global smpStackTops
@@ -123,3 +239,20 @@ smpMAIR:
 .global smpTCR
 smpTCR:
     .quad 0
+
+.global smpGoAllocLock
+smpGoAllocLock:
+    .word 0
+    .word 0
+
+/*
+ * smpAllocMeta layout (5 * 8 = 40 bytes):
+ *   [0] = &runtime.heapptr
+ *   [1] = &runtime.heapEnd
+ *   [2] = &runtime.gcTotalAlloc
+ *   [3] = &runtime.gcMallocs
+ *   [4] = total calls served by smpRuntimeAlloc
+ */
+.global smpAllocMeta
+smpAllocMeta:
+    .quad 0, 0, 0, 0, 0

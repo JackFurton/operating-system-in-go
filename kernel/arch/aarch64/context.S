@@ -56,12 +56,14 @@ contextSwitch:
 
 /*
  * taskTrampoline is the initial LR for newly spawned tasks.
- * contextSwitch is always entered with IRQs masked, so a brand-new task
- * unmasks IRQs here before entering Go's goosTaskEntry().
+ * contextSwitch is always entered with IRQs masked and schedLock held.
+ * A brand-new task releases schedLock (and clears prev task's onCPU) via
+ * goosFinishSwitch before unmasking IRQs and entering Go's goosTaskEntry().
  */
 .global taskTrampoline
 .type taskTrampoline, %function
 taskTrampoline:
+    bl      goosFinishSwitch
     msr     daifclr, #2
     isb
     bl      goosTaskEntry

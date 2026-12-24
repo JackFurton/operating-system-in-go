@@ -1,15 +1,18 @@
-// Package sched implements GoOS's preemptive round-robin kernel task scheduler.
+// Package sched implements GoOS's 4-core SMP preemptive round-robin kernel
+// task scheduler.
 //
 // Each task gets its own 64 KiB kernel stack allocated from the PMM and runs in
 // EL1 (or transitions into an isolated EL0 user address space via TTBR0_EL1).
-// The ARM Generic Timer (100 Hz) drives preemptive time-slicing via
-// trap.SetPostIRQHook, while tasks can also cooperatively Yield(), SleepMs(),
-// or block on scheduler wait queues without spin-yielding.
+// All online Cortex-A53 cores (0..3) run independent 100 Hz ARM Generic Timer
+// ticks and reschedule via GICv2 SGI 0 IPIs with strict per-CPU ownership
+// (`onCPU`) so no two cores can ever execute the same task or stack simultaneously.
 package sched
 
 import (
+	"runtime/volatile"
 	"unsafe"
 
+	"github.com/JackFurton/operating-system-in-go/pkg/gic"
 	"github.com/JackFurton/operating-system-in-go/pkg/mm"
 	"github.com/JackFurton/operating-system-in-go/pkg/psci"
 	"github.com/JackFurton/operating-system-in-go/pkg/timer"
@@ -17,7 +20,8 @@ import (
 )
 
 const (
-	MaxTasks       = 32
+	MaxCPUs        = 4
+	MaxTasks       = 64
 	TaskStackPages = 16 // 16 * 4 KiB = 64 KiB per kernel task stack
 	TaskStackBytes = uintptr(TaskStackPages) * mm.PageSize
 	TimeSliceTicks = 2 // 20 ms per time quantum at 100 Hz
@@ -79,81 +83,245 @@ type TaskInfo struct {
 	StackBytes uintptr
 }
 
+// CPUStats reports per-core scheduler activity.
+type CPUStats struct {
+	Online    bool
+	Ticks     uint64
+	Switches  uint64
+	SchedRuns uint64
+	CurTID    uint32
+}
+
+type cpuState struct {
+	online         uint32
+	currentIdx     int
+	prevIdx        int
+	idleIdx        int
+	sliceRemaining uint64
+	needResched    uint32
+	activeTTBR0    uint64
+	switches       uint64
+	ticks          uint64
+	schedRuns      uint64
+	inIdle         uint32
+}
+
 type task struct {
-	id        uint32
-	name      string
-	state     TaskState
-	ctx       Context
-	fn        func()
-	fnArg     func(uintptr)
-	arg       uintptr
-	stackBase uintptr // 0 for boot task (uses linker boot stack)
-	ttbr0     uint64  // 0 = kernel root page table; non-zero = per-process EL0 L1 table
-	waitChan  uintptr
-	wakeTick  uint64
-	ticksRun  uint64
-	switches  uint64
+	id          uint32
+	name        string
+	state       TaskState
+	ctx         Context
+	fn          func()
+	fnArg       func(uintptr)
+	arg         uintptr
+	stackBase   uintptr // 0 for boot task or secondary core boot stack
+	ttbr0       uint64  // 0 = kernel root page table; non-zero = per-process EL0 L1 table
+	waitChan    uintptr
+	wakeTick    uint64
+	ticksRun    uint64
+	switches    uint64
 	exitCode    int64
-	killed      bool
+	killed      uint32
 	isIdle      bool
 	userManaged bool // true for EL0 process tasks that own a TTBR0 table & teardown path
+	onCPU       int8 // -1 if not currently executing on any CPU; 0..3 = owning CPU
+	pinCPU      int8 // -1 if free to run on any CPU; 0..3 = pinned to that CPU
 }
 
 //export contextSwitch
 func contextSwitch(oldCtx, newCtx *Context)
 
+//export readCoreID
+func readCoreID() uint64
+
 //go:extern taskTrampoline
 var taskTrampolineSym [0]byte
 
+var idleNames = [MaxCPUs]string{"idle", "idle1", "idle2", "idle3"}
+
 var (
-	tasks          [MaxTasks]task
-	tasksSnapRing  [4][MaxTasks]TaskInfo
-	tasksSnapIdx   uint32
-	currentIdx     int
-	nextTID        uint32 = 1
-	sliceRemaining uint64 = TimeSliceTicks
-	needResched    bool
-	totalSwitches  uint64
-	initialized    bool
-	schedLock      uint32
+	tasks         [MaxTasks]task
+	tasksSnapRing [8][MaxTasks]TaskInfo
+	tasksSnapIdx  uint32
+	perCPU        [MaxCPUs]cpuState
+	nextTID       uint32 = 1
+	rrCursor      int
+	kickCursor    int
+	totalSwitches uint64
+	initialized   bool
+	schedLock     uint32
 )
 
-// Init converts the currently executing boot flow into Task 1 ("kernel") and
-// spawns the idle task (Task 2, "idle"), then hooks timer & post-IRQ preemption.
+func currentCPU() int {
+	cid := int(readCoreID())
+	if cid < 0 || cid >= MaxCPUs {
+		return 0
+	}
+	return cid
+}
+
+// Init converts the currently executing boot flow on Core 0 into Task 1 ("kernel")
+// and spawns Core 0's idle task (Task 2, "idle"), then hooks timer, SGI 0, and
+// post-IRQ preemption.
 func Init() {
 	state := psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&schedLock)
 
 	for i := range tasks {
-		tasks[i] = task{}
+		tasks[i] = task{onCPU: -1, pinCPU: -1}
+	}
+	for i := range perCPU {
+		perCPU[i] = cpuState{
+			currentIdx: -1,
+			prevIdx:    -1,
+			idleIdx:    -1,
+		}
 	}
 
-	// Slot 0: current boot execution becomes Task 1 ("kernel").
+	// Slot 0: Core 0 boot execution becomes Task 1 ("kernel").
 	tasks[0] = task{
-		id:    nextTID,
-		name:  "kernel",
-		state: StateRunning,
+		id:     nextTID,
+		name:   "kernel",
+		state:  StateRunning,
+		onCPU:  0,
+		pinCPU: -1,
 	}
 	nextTID++
-	currentIdx = 0
-	sliceRemaining = TimeSliceTicks
+
+	// Slot 1: Core 0 dedicated idle task.
+	idleSlot := spawnLocked(idleNames[0], idleLoop, nil, 0, 0, false, true, 0)
+
+	perCPU[0] = cpuState{
+		online:         1,
+		currentIdx:     0,
+		prevIdx:        -1,
+		idleIdx:        idleSlot,
+		sliceRemaining: TimeSliceTicks,
+		activeTTBR0:    uint64(mm.RootTableAddr()),
+	}
 	initialized = true
 
-	// Slot 1: idle task runs WFI whenever no other task is runnable.
-	spawnLocked("idle", idleLoop, nil, 0, 0, false, true)
-
 	timer.SetTickHook(onTimerTick)
+	trap.RegisterIRQ(gic.SGIResched, onReschedSGI)
 	trap.SetPostIRQHook(onPostIRQ)
 
 	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
 }
 
+// SecondaryLoop registers a secondary core (1..3) with the SMP scheduler using
+// its boot stack as its dedicated idle task, unmasks IRQs, and enters the idle
+// scheduling loop. Never returns.
+func SecondaryLoop(cpuID int) {
+	if cpuID <= 0 || cpuID >= MaxCPUs {
+		for {
+			psci.WFI()
+		}
+	}
+
+	psci.DisableIRQs()
+	mm.RawSpinLock(&schedLock)
+
+	slot := -1
+	for i := 0; i < MaxTasks; i++ {
+		if tasks[i].state == StateUnused {
+			slot = i
+			break
+		}
+	}
+	if slot < 0 {
+		mm.RawSpinUnlock(&schedLock)
+		for {
+			psci.WFI()
+		}
+	}
+
+	id := nextTID
+	nextTID++
+	tasks[slot] = task{
+		id:        id,
+		name:      idleNames[cpuID],
+		state:     StateRunning,
+		stackBase: 0, // uses secondary core's PMM boot stack
+		isIdle:    true,
+		onCPU:     int8(cpuID),
+		pinCPU:    int8(cpuID),
+	}
+
+	perCPU[cpuID] = cpuState{
+		online:         1,
+		currentIdx:     slot,
+		prevIdx:        -1,
+		idleIdx:        slot,
+		sliceRemaining: TimeSliceTicks,
+		activeTTBR0:    uint64(mm.RootTableAddr()),
+		inIdle:         1,
+	}
+	psci.DSB()
+	mm.RawSpinUnlock(&schedLock)
+
+	psci.EnableIRQs()
+	idleLoop()
+}
+
+// CPUOnline reports whether cpuID has joined the SMP scheduler.
+func CPUOnline(cpuID int) bool {
+	if cpuID < 0 || cpuID >= MaxCPUs {
+		return false
+	}
+	return (*volatile.Register32)(unsafe.Pointer(&perCPU[cpuID].online)).Get() != 0
+}
+
+// GetCPUStats returns a snapshot of scheduler activity for cpuID (0..3).
+func GetCPUStats(cpuID int) CPUStats {
+	if cpuID < 0 || cpuID >= MaxCPUs || !initialized {
+		return CPUStats{}
+	}
+	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
+	c := &perCPU[cpuID]
+	var tid uint32
+	if c.currentIdx >= 0 && c.currentIdx < MaxTasks {
+		tid = tasks[c.currentIdx].id
+	}
+	st := CPUStats{
+		Online:    c.online != 0,
+		Ticks:     c.ticks,
+		Switches:  c.switches,
+		SchedRuns: c.schedRuns,
+		CurTID:    tid,
+	}
+	mm.RawSpinUnlock(&schedLock)
+	psci.RestoreIRQs(state)
+	return st
+}
+
 func idleLoop() {
 	for {
-		psci.WFI()
-		Yield()
+		idleWait()
 	}
+}
+
+// idleWait checks for runnable tasks under schedLock; if none exist, enters WFI
+// with IRQs masked (ARMv8 WFI wakes on any pending IRQ/SGI even when PSTATE.I=1)
+// and then restores IRQs so no wakeup IPI can ever be lost between check and WFI.
+func idleWait() {
+	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
+	cpu := currentCPU()
+	if hasRunnableForCPULocked(cpu) {
+		cur := perCPU[cpu].currentIdx
+		if tasks[cur].state == StateRunning {
+			tasks[cur].state = StateReady
+		}
+		scheduleLocked(cpu)
+		psci.RestoreIRQs(state)
+		return
+	}
+	perCPU[cpu].inIdle = 1
+	mm.RawSpinUnlock(&schedLock)
+	psci.WFI()
+	psci.RestoreIRQs(state)
 }
 
 // Spawn creates a new runnable kernel task with its own 64 KiB PMM stack.
@@ -161,9 +329,49 @@ func idleLoop() {
 func Spawn(name string, fn func()) uint32 {
 	state := psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&schedLock)
-	id := spawnLocked(name, fn, nil, 0, 0, false, false)
+	slot := spawnLocked(name, fn, nil, 0, 0, false, false, -1)
+	var id uint32
+	var wakeMask uint8
+	if slot >= 0 {
+		id = tasks[slot].id
+		wakeMask = pickIdleCPUMaskLocked(currentCPU(), 1)
+	}
 	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
+	if wakeMask != 0 {
+		gic.SendSGI(gic.SGIResched, wakeMask)
+	}
+	return id
+}
+
+// SpawnOnCPU creates a new runnable kernel task pinned to cpuID (0..MaxCPUs-1).
+// Passing a negative cpuID allows the task to run on any online CPU.
+func SpawnOnCPU(name string, fn func(), cpuID int) uint32 {
+	pin := int8(-1)
+	if cpuID >= 0 && cpuID < MaxCPUs {
+		pin = int8(cpuID)
+	}
+	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
+	slot := spawnLocked(name, fn, nil, 0, 0, false, false, pin)
+	var id uint32
+	var wakeMask uint8
+	if slot >= 0 {
+		id = tasks[slot].id
+		caller := currentCPU()
+		if pin >= 0 {
+			if int(pin) != caller && perCPU[pin].online != 0 && perCPU[pin].inIdle != 0 {
+				wakeMask = 1 << uint(pin)
+			}
+		} else {
+			wakeMask = pickIdleCPUMaskLocked(caller, 1)
+		}
+	}
+	mm.RawSpinUnlock(&schedLock)
+	psci.RestoreIRQs(state)
+	if wakeMask != 0 {
+		gic.SendSGI(gic.SGIResched, wakeMask)
+	}
 	return id
 }
 
@@ -172,9 +380,18 @@ func Spawn(name string, fn func()) uint32 {
 func SpawnArg(name string, fn func(uintptr), arg uintptr) uint32 {
 	state := psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&schedLock)
-	id := spawnLocked(name, nil, fn, arg, 0, false, false)
+	slot := spawnLocked(name, nil, fn, arg, 0, false, false, -1)
+	var id uint32
+	var wakeMask uint8
+	if slot >= 0 {
+		id = tasks[slot].id
+		wakeMask = pickIdleCPUMaskLocked(currentCPU(), 1)
+	}
 	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
+	if wakeMask != 0 {
+		gic.SendSGI(gic.SGIResched, wakeMask)
+	}
 	return id
 }
 
@@ -183,13 +400,22 @@ func SpawnArg(name string, fn func(uintptr), arg uintptr) uint32 {
 func SpawnArgWithTTBR0(name string, fn func(uintptr), arg uintptr, ttbr0 uint64) uint32 {
 	state := psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&schedLock)
-	id := spawnLocked(name, nil, fn, arg, ttbr0, true, false)
+	slot := spawnLocked(name, nil, fn, arg, ttbr0, true, false, -1)
+	var id uint32
+	var wakeMask uint8
+	if slot >= 0 {
+		id = tasks[slot].id
+		wakeMask = pickIdleCPUMaskLocked(currentCPU(), 1)
+	}
 	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
+	if wakeMask != 0 {
+		gic.SendSGI(gic.SGIResched, wakeMask)
+	}
 	return id
 }
 
-func spawnLocked(name string, fn func(), fnArg func(uintptr), arg uintptr, ttbr0 uint64, userManaged bool, isIdle bool) uint32 {
+func spawnLocked(name string, fn func(), fnArg func(uintptr), arg uintptr, ttbr0 uint64, userManaged bool, isIdle bool, pinCPU int8) int {
 	reapDeadLocked()
 
 	slot := -1
@@ -200,12 +426,12 @@ func spawnLocked(name string, fn func(), fnArg func(uintptr), arg uintptr, ttbr0
 		}
 	}
 	if slot < 0 {
-		return 0
+		return -1
 	}
 
 	stackBase, ok := mm.AllocPages(TaskStackPages)
 	if !ok {
-		return 0
+		return -1
 	}
 	stackTop := (stackBase + TaskStackBytes) &^ 15
 
@@ -223,33 +449,85 @@ func spawnLocked(name string, fn func(), fnArg func(uintptr), arg uintptr, ttbr0
 		ttbr0:       ttbr0,
 		userManaged: userManaged,
 		isIdle:      isIdle,
+		onCPU:       -1,
+		pinCPU:      pinCPU,
 		ctx: Context{
 			SP: uint64(stackTop),
 			LR: uint64(uintptr(unsafe.Pointer(&taskTrampolineSym))),
 		},
 	}
-	return id
+	return slot
 }
 
 func reapDeadLocked() {
 	for i := 0; i < MaxTasks; i++ {
-		if i == currentIdx {
-			continue
-		}
-		if tasks[i].state == StateDead {
+		if tasks[i].state == StateDead && tasks[i].onCPU < 0 {
 			if tasks[i].stackBase != 0 {
 				mm.FreePages(tasks[i].stackBase, TaskStackPages)
 			}
-			tasks[i] = task{}
+			tasks[i] = task{onCPU: -1, pinCPU: -1}
 		}
 	}
 }
 
+func hasRunnableForCPULocked(cpu int) bool {
+	for i := 0; i < MaxTasks; i++ {
+		t := &tasks[i]
+		if t.state == StateReady && !t.isIdle && t.onCPU < 0 && (t.pinCPU < 0 || int(t.pinCPU) == cpu) {
+			return true
+		}
+	}
+	return false
+}
+
+func pickIdleCPUMaskLocked(callerCPU int, count int) uint8 {
+	if count <= 0 {
+		return 0
+	}
+	var mask uint8
+	picked := 0
+	for i := 0; i < MaxCPUs && picked < count; i++ {
+		c := (kickCursor + i) % MaxCPUs
+		if c == callerCPU {
+			continue
+		}
+		if perCPU[c].online != 0 && perCPU[c].inIdle != 0 {
+			mask |= 1 << uint(c)
+			picked++
+			kickCursor = (c + 1) % MaxCPUs
+		}
+	}
+	return mask
+}
+
+// finishSwitchLocked clears the previous task's onCPU ownership on the current
+// CPU and releases schedLock after contextSwitch has moved onto the new stack.
+func finishSwitchLocked() {
+	cpu := currentCPU()
+	prev := perCPU[cpu].prevIdx
+	if prev >= 0 && prev < MaxTasks {
+		tasks[prev].onCPU = -1
+	}
+	perCPU[cpu].prevIdx = -1
+	mm.RawSpinUnlock(&schedLock)
+}
+
+//export goosFinishSwitch
+func goosFinishSwitch() {
+	finishSwitchLocked()
+}
+
 //export goosTaskEntry
 func goosTaskEntry() {
-	fn := tasks[currentIdx].fn
-	fnArg := tasks[currentIdx].fnArg
-	arg := tasks[currentIdx].arg
+	state := psci.SaveAndDisableIRQs()
+	mm.RawSpinLock(&schedLock)
+	cur := perCPU[currentCPU()].currentIdx
+	fn := tasks[cur].fn
+	fnArg := tasks[cur].fnArg
+	arg := tasks[cur].arg
+	mm.RawSpinUnlock(&schedLock)
+	psci.RestoreIRQs(state)
+
 	if fn != nil {
 		fn()
 	} else if fnArg != nil {
@@ -267,11 +545,13 @@ func Exit() {
 func ExitWithCode(code int64) {
 	psci.DisableIRQs()
 	mm.RawSpinLock(&schedLock)
-	tasks[currentIdx].exitCode = code
-	tasks[currentIdx].ttbr0 = 0
-	tasks[currentIdx].waitChan = 0
-	tasks[currentIdx].state = StateDead
-	scheduleLocked()
+	cpu := currentCPU()
+	cur := perCPU[cpu].currentIdx
+	tasks[cur].exitCode = code
+	tasks[cur].ttbr0 = 0
+	tasks[cur].waitChan = 0
+	tasks[cur].state = StateDead
+	scheduleLocked(cpu)
 	// Unreachable.
 	for {
 		psci.WFI()
@@ -285,10 +565,12 @@ func Yield() {
 	}
 	state := psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&schedLock)
-	if tasks[currentIdx].state == StateRunning {
-		tasks[currentIdx].state = StateReady
+	cpu := currentCPU()
+	cur := perCPU[cpu].currentIdx
+	if tasks[cur].state == StateRunning {
+		tasks[cur].state = StateReady
 	}
-	scheduleLocked()
+	scheduleLocked(cpu)
 	psci.RestoreIRQs(state)
 }
 
@@ -309,9 +591,11 @@ func SleepMs(ms uint64) {
 
 	state := psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&schedLock)
-	tasks[currentIdx].wakeTick = timer.Ticks() + ticks
-	tasks[currentIdx].state = StateSleeping
-	scheduleLocked()
+	cpu := currentCPU()
+	cur := perCPU[cpu].currentIdx
+	tasks[cur].wakeTick = timer.Ticks() + ticks
+	tasks[cur].state = StateSleeping
+	scheduleLocked(cpu)
 	psci.RestoreIRQs(state)
 }
 
@@ -323,9 +607,11 @@ func BlockCurrent(key uintptr) {
 	}
 	state := psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&schedLock)
-	tasks[currentIdx].waitChan = key
-	tasks[currentIdx].state = StateBlocked
-	scheduleLocked()
+	cpu := currentCPU()
+	cur := perCPU[cpu].currentIdx
+	tasks[cur].waitChan = key
+	tasks[cur].state = StateBlocked
+	scheduleLocked(cpu)
 	psci.RestoreIRQs(state)
 }
 
@@ -340,21 +626,25 @@ func BlockUnlock(key uintptr, lockWord *uint32) {
 		return
 	}
 	mm.RawSpinLock(&schedLock)
-	tasks[currentIdx].waitChan = key
-	tasks[currentIdx].state = StateBlocked
+	cpu := currentCPU()
+	cur := perCPU[cpu].currentIdx
+	tasks[cur].waitChan = key
+	tasks[cur].state = StateBlocked
 	if lockWord != nil {
 		mm.RawSpinUnlock(lockWord)
 	}
-	scheduleLocked()
+	scheduleLocked(cpu)
 }
 
-// WakeOne transitions a single task blocked on key back to StateReady.
+// WakeOne transitions a single task blocked on key back to StateReady and kicks
+// an idle core via SGI 0 if available.
 func WakeOne(key uintptr) bool {
 	if !initialized || key == 0 {
 		return false
 	}
 	state := psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&schedLock)
+	cpu := currentCPU()
 	woken := false
 	for i := 0; i < MaxTasks; i++ {
 		if tasks[i].state == StateBlocked && tasks[i].waitChan == key {
@@ -364,21 +654,32 @@ func WakeOne(key uintptr) bool {
 			break
 		}
 	}
-	if woken && tasks[currentIdx].isIdle {
-		needResched = true
+	var wakeMask uint8
+	if woken {
+		cur := perCPU[cpu].currentIdx
+		if cur >= 0 && tasks[cur].isIdle {
+			(*volatile.Register32)(unsafe.Pointer(&perCPU[cpu].needResched)).Set(1)
+		} else {
+			wakeMask = pickIdleCPUMaskLocked(cpu, 1)
+		}
 	}
 	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
+	if wakeMask != 0 {
+		gic.SendSGI(gic.SGIResched, wakeMask)
+	}
 	return woken
 }
 
-// WakeAll transitions every task blocked on key back to StateReady.
+// WakeAll transitions every task blocked on key back to StateReady and kicks
+// idle cores via SGI 0.
 func WakeAll(key uintptr) int {
 	if !initialized || key == 0 {
 		return 0
 	}
 	state := psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&schedLock)
+	cpu := currentCPU()
 	woken := 0
 	for i := 0; i < MaxTasks; i++ {
 		if tasks[i].state == StateBlocked && tasks[i].waitChan == key {
@@ -387,11 +688,23 @@ func WakeAll(key uintptr) int {
 			woken++
 		}
 	}
-	if woken > 0 && tasks[currentIdx].isIdle {
-		needResched = true
+	var wakeMask uint8
+	if woken > 0 {
+		rem := woken
+		cur := perCPU[cpu].currentIdx
+		if cur >= 0 && tasks[cur].isIdle {
+			(*volatile.Register32)(unsafe.Pointer(&perCPU[cpu].needResched)).Set(1)
+			rem--
+		}
+		if rem > 0 {
+			wakeMask = pickIdleCPUMaskLocked(cpu, rem)
+		}
 	}
 	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
+	if wakeMask != 0 {
+		gic.SendSGI(gic.SGIResched, wakeMask)
+	}
 	return woken
 }
 
@@ -403,24 +716,30 @@ func SetCurrentTTBR0(ttbr0 uint64) {
 	}
 	state := psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&schedLock)
-	tasks[currentIdx].ttbr0 = ttbr0
+	cpu := currentCPU()
+	cur := perCPU[cpu].currentIdx
+	tasks[cur].ttbr0 = ttbr0
 	target := uintptr(ttbr0)
 	if target == 0 {
 		target = mm.RootTableAddr()
 	}
-	mm.RawSpinUnlock(&schedLock)
+	perCPU[cpu].activeTTBR0 = uint64(target)
 	mm.SwitchTTBR0(target)
+	mm.RawSpinUnlock(&schedLock)
 	psci.RestoreIRQs(state)
 }
 
 // Kill terminates (or marks killed for clean EL0 teardown) the task with the given TID.
-// Refuses to kill the kernel boot task (slot 0) or the idle task.
+// Refuses to kill the kernel boot task (slot 0) or any idle task.
 func Kill(tid uint32) bool {
 	if !initialized || tid == 0 {
 		return false
 	}
 	state := psci.SaveAndDisableIRQs()
 	mm.RawSpinLock(&schedLock)
+	cpu := currentCPU()
+	cur := perCPU[cpu].currentIdx
+
 	for i := 0; i < MaxTasks; i++ {
 		if tasks[i].id != tid || tasks[i].state == StateUnused || tasks[i].state == StateDead {
 			continue
@@ -430,8 +749,13 @@ func Kill(tid uint32) bool {
 			psci.RestoreIRQs(state)
 			return false
 		}
-		tasks[i].killed = true
+		(*volatile.Register32)(unsafe.Pointer(&tasks[i].killed)).Set(1)
 		tasks[i].exitCode = -9
+
+		var kickMask uint8
+		if tasks[i].onCPU >= 0 && int(tasks[i].onCPU) != cpu {
+			kickMask = 1 << uint(tasks[i].onCPU)
+		}
 
 		if tasks[i].userManaged {
 			// User process task: keep runnable so its start/trap/teardown path
@@ -439,18 +763,25 @@ func Kill(tid uint32) bool {
 			if tasks[i].state == StateSleeping || tasks[i].state == StateBlocked {
 				tasks[i].waitChan = 0
 				tasks[i].state = StateReady
+				kickMask |= pickIdleCPUMaskLocked(cpu, 1)
 			}
 			mm.RawSpinUnlock(&schedLock)
 			psci.RestoreIRQs(state)
+			if kickMask != 0 {
+				gic.SendSGI(gic.SGIResched, kickMask)
+			}
 			return true
 		}
 
 		tasks[i].waitChan = 0
 		tasks[i].state = StateDead
-		if i == currentIdx {
-			scheduleLocked()
+		if i == cur {
+			scheduleLocked(cpu)
 		} else {
 			mm.RawSpinUnlock(&schedLock)
+			if kickMask != 0 {
+				gic.SendSGI(gic.SGIResched, kickMask)
+			}
 		}
 		psci.RestoreIRQs(state)
 		return true
@@ -465,20 +796,28 @@ func IsKilled() bool {
 	if !initialized {
 		return false
 	}
-	return tasks[currentIdx].killed
+	state := psci.SaveAndDisableIRQs()
+	cur := perCPU[currentCPU()].currentIdx
+	killed := (*volatile.Register32)(unsafe.Pointer(&tasks[cur].killed)).Get() != 0
+	psci.RestoreIRQs(state)
+	return killed
 }
 
-// CurrentID returns the TID of the currently running task.
+// CurrentID returns the TID of the currently running task on the calling CPU.
 func CurrentID() uint32 {
 	if !initialized {
 		return 0
 	}
-	return tasks[currentIdx].id
+	state := psci.SaveAndDisableIRQs()
+	cur := perCPU[currentCPU()].currentIdx
+	id := tasks[cur].id
+	psci.RestoreIRQs(state)
+	return id
 }
 
-// TotalSwitches returns the total number of context switches performed since boot.
+// TotalSwitches returns the total number of context switches across all cores since boot.
 func TotalSwitches() uint64 {
-	return totalSwitches
+	return (*volatile.Register64)(unsafe.Pointer(&totalSwitches)).Get()
 }
 
 // Tasks returns a snapshot of all active tasks for `ps` and `/proc/tasks`.
@@ -488,7 +827,7 @@ func Tasks() []TaskInfo {
 	mm.RawSpinLock(&schedLock)
 	reapDeadLocked()
 
-	bufIdx := tasksSnapIdx & 3
+	bufIdx := tasksSnapIdx & 7
 	tasksSnapIdx++
 	n := 0
 	for i := 0; i < MaxTasks; i++ {
@@ -498,7 +837,11 @@ func Tasks() []TaskInfo {
 		}
 		sb := TaskStackBytes
 		if t.stackBase == 0 {
-			sb = 256 * 1024
+			if t.isIdle {
+				sb = 32 * 1024
+			} else {
+				sb = 256 * 1024
+			}
 		}
 		tasksSnapRing[bufIdx][n] = TaskInfo{
 			ID:         t.id,
@@ -516,119 +859,184 @@ func Tasks() []TaskInfo {
 	return tasksSnapRing[bufIdx][:n]
 }
 
-// onTimerTick runs inside the ARM timer IRQ (IRQs masked, before EOI).
+// onReschedSGI handles GICv2 SGI 0 reschedule IPIs on any core.
+func onReschedSGI() {
+	if !initialized {
+		return
+	}
+	cpu := currentCPU()
+	(*volatile.Register32)(unsafe.Pointer(&perCPU[cpu].needResched)).Set(1)
+}
+
+// onTimerTick runs inside the ARM timer IRQ on EVERY online core (IRQs masked, before EOI).
 func onTimerTick() {
 	if !initialized {
 		return
 	}
+	cpu := currentCPU()
 	mm.RawSpinLock(&schedLock)
-	now := timer.Ticks()
-	tasks[currentIdx].ticksRun++
+	if perCPU[cpu].online == 0 || perCPU[cpu].currentIdx < 0 {
+		mm.RawSpinUnlock(&schedLock)
+		return
+	}
 
-	// Wake any sleeping tasks whose wake deadline has arrived.
-	wokeAny := false
-	for i := 0; i < MaxTasks; i++ {
-		if tasks[i].state == StateSleeping && now >= tasks[i].wakeTick {
-			tasks[i].state = StateReady
-			wokeAny = true
+	perCPU[cpu].ticks++
+	curIdx := perCPU[cpu].currentIdx
+	tasks[curIdx].ticksRun++
+
+	// Core 0 advances the wall-clock tick counter, so Core 0 wakes expired sleepers
+	// and sends reschedule SGIs to idle peer cores when multiple tasks wake up.
+	var wakeMask uint8
+	if cpu == 0 {
+		now := timer.Ticks()
+		wokeCount := 0
+		for i := 0; i < MaxTasks; i++ {
+			if tasks[i].state == StateSleeping && now >= tasks[i].wakeTick {
+				tasks[i].state = StateReady
+				wokeCount++
+			}
 		}
-	}
-
-	// Preempt immediately if currently idling and a real task just woke up.
-	if tasks[currentIdx].isIdle && wokeAny {
-		needResched = true
-		mm.RawSpinUnlock(&schedLock)
-		return
-	}
-
-	if sliceRemaining > 0 {
-		sliceRemaining--
-	}
-	if sliceRemaining == 0 {
-		needResched = true
-	}
-	mm.RawSpinUnlock(&schedLock)
-}
-
-// onPostIRQ runs right after GICC_EOIR with IRQs still masked.
-func onPostIRQ() {
-	if !initialized || !needResched {
-		return
-	}
-	mm.RawSpinLock(&schedLock)
-	if !needResched {
-		mm.RawSpinUnlock(&schedLock)
-		return
-	}
-	needResched = false
-	if tasks[currentIdx].state == StateRunning {
-		tasks[currentIdx].state = StateReady
-	}
-	scheduleLocked()
-}
-
-// scheduleLocked picks the next runnable task (round-robin, preferring non-idle),
-// switches TTBR0_EL1 when moving between address spaces, and performs the AArch64
-// context switch. Must be called with IRQs masked and schedLock held; unlocks
-// schedLock before switching or returning.
-func scheduleLocked() {
-	reapDeadLocked()
-
-	nextIdx := -1
-	idleIdx := -1
-
-	// Round-robin search starting right after currentIdx, preferring non-idle tasks.
-	for offset := 1; offset <= MaxTasks; offset++ {
-		idx := (currentIdx + offset) % MaxTasks
-		if tasks[idx].state == StateReady {
-			if tasks[idx].isIdle {
-				idleIdx = idx
-			} else {
-				nextIdx = idx
-				break
+		if wokeCount > 0 {
+			rem := wokeCount
+			if tasks[curIdx].isIdle {
+				(*volatile.Register32)(unsafe.Pointer(&perCPU[cpu].needResched)).Set(1)
+				rem--
+			}
+			if rem > 0 {
+				wakeMask = pickIdleCPUMaskLocked(cpu, rem)
 			}
 		}
 	}
 
+	if tasks[curIdx].isIdle {
+		if hasRunnableForCPULocked(cpu) {
+			(*volatile.Register32)(unsafe.Pointer(&perCPU[cpu].needResched)).Set(1)
+		}
+		mm.RawSpinUnlock(&schedLock)
+		if wakeMask != 0 {
+			gic.SendSGI(gic.SGIResched, wakeMask)
+		}
+		return
+	}
+
+	if perCPU[cpu].sliceRemaining > 0 {
+		perCPU[cpu].sliceRemaining--
+	}
+	if perCPU[cpu].sliceRemaining == 0 {
+		(*volatile.Register32)(unsafe.Pointer(&perCPU[cpu].needResched)).Set(1)
+	}
+	mm.RawSpinUnlock(&schedLock)
+
+	if wakeMask != 0 {
+		gic.SendSGI(gic.SGIResched, wakeMask)
+	}
+}
+
+// onPostIRQ runs right after GICC_EOIR with IRQs still masked.
+func onPostIRQ() {
+	if !initialized {
+		return
+	}
+	cpu := currentCPU()
+	nr := (*volatile.Register32)(unsafe.Pointer(&perCPU[cpu].needResched))
+	if nr.Get() == 0 {
+		return
+	}
+	mm.RawSpinLock(&schedLock)
+	if perCPU[cpu].online == 0 || nr.Get() == 0 {
+		mm.RawSpinUnlock(&schedLock)
+		return
+	}
+	nr.Set(0)
+	curIdx := perCPU[cpu].currentIdx
+	if tasks[curIdx].state == StateRunning {
+		tasks[curIdx].state = StateReady
+	}
+	scheduleLocked(cpu)
+}
+
+// scheduleLocked picks the next runnable task for cpu (round-robin, preferring
+// non-idle tasks not owned by any other core), switches TTBR0_EL1 if needed,
+// and executes contextSwitch while keeping schedLock held until the target stack
+// is active and finishSwitchLocked() clears prev.onCPU and unlocks schedLock.
+func scheduleLocked(cpu int) {
+	reapDeadLocked()
+
+	curIdx := perCPU[cpu].currentIdx
+	idleIdx := perCPU[cpu].idleIdx
+	nextIdx := -1
+
+	// Round-robin search preferring non-idle tasks that are not owned by another core.
+	start := rrCursor
+	for offset := 1; offset <= MaxTasks; offset++ {
+		idx := (start + offset) % MaxTasks
+		t := &tasks[idx]
+		if t.state != StateReady || t.isIdle {
+			continue
+		}
+		if t.onCPU >= 0 && idx != curIdx {
+			continue
+		}
+		if t.pinCPU >= 0 && int(t.pinCPU) != cpu {
+			continue
+		}
+		nextIdx = idx
+		rrCursor = idx
+		break
+	}
+
 	if nextIdx < 0 {
-		// Fall back to idle task if no regular task is ready.
-		if idleIdx >= 0 {
+		// Fall back to THIS CPU's dedicated idle task.
+		if idleIdx >= 0 && (tasks[idleIdx].state == StateReady || idleIdx == curIdx) {
 			nextIdx = idleIdx
-		} else if tasks[currentIdx].state == StateReady {
-			nextIdx = currentIdx
+		} else if tasks[curIdx].state == StateReady {
+			nextIdx = curIdx
 		} else {
 			mm.RawSpinUnlock(&schedLock)
 			return
 		}
 	}
 
-	sliceRemaining = TimeSliceTicks
-	if nextIdx == currentIdx {
-		tasks[currentIdx].state = StateRunning
+	perCPU[cpu].sliceRemaining = TimeSliceTicks
+	if nextIdx == curIdx {
+		tasks[curIdx].state = StateRunning
+		tasks[curIdx].onCPU = int8(cpu)
+		if tasks[curIdx].isIdle {
+			perCPU[cpu].inIdle = 1
+		} else {
+			perCPU[cpu].inIdle = 0
+		}
 		mm.RawSpinUnlock(&schedLock)
 		return
 	}
 
-	prevIdx := currentIdx
-	prevTTBR0 := tasks[prevIdx].ttbr0
-	if prevTTBR0 == 0 {
-		prevTTBR0 = uint64(mm.RootTableAddr())
-	}
+	prevIdx := curIdx
 	nextTTBR0 := tasks[nextIdx].ttbr0
 	if nextTTBR0 == 0 {
 		nextTTBR0 = uint64(mm.RootTableAddr())
 	}
 
-	currentIdx = nextIdx
+	perCPU[cpu].prevIdx = prevIdx
+	perCPU[cpu].currentIdx = nextIdx
 	tasks[nextIdx].state = StateRunning
+	tasks[nextIdx].onCPU = int8(cpu)
 	tasks[nextIdx].switches++
-	totalSwitches++
+	perCPU[cpu].switches++
+	if tasks[nextIdx].isIdle {
+		perCPU[cpu].inIdle = 1
+	} else {
+		perCPU[cpu].inIdle = 0
+		perCPU[cpu].schedRuns++
+	}
+	(*volatile.Register64)(unsafe.Pointer(&totalSwitches)).Set(totalSwitches + 1)
 
-	mm.RawSpinUnlock(&schedLock)
-
-	if nextTTBR0 != prevTTBR0 {
+	if nextTTBR0 != perCPU[cpu].activeTTBR0 {
+		perCPU[cpu].activeTTBR0 = nextTTBR0
 		mm.SwitchTTBR0(uintptr(nextTTBR0))
 	}
 
+	// Keep schedLock held across contextSwitch so no other core can pick or reap
+	// prevIdx while this CPU is still saving prevIdx's registers on prevIdx's stack.
 	contextSwitch(&tasks[prevIdx].ctx, &tasks[nextIdx].ctx)
+	finishSwitchLocked()
 }
