@@ -19,7 +19,7 @@ var builtinNames = []string{
 	"help", "uname", "uptime", "meminfo", "free", "ps", "ls", "cd", "pwd",
 	"cat", "write", "touch", "mkdir", "rm", "mv", "cp", "stat", "hexdump",
 	"grep", "wc", "head", "tail", "find", "echo", "env", "export", "unset",
-	"sync", "spawn", "demo", "exec", "ifconfig", "ping", "cores", "edit",
+	"sync", "spawn", "demo", "exec", "ifconfig", "ping", "nslookup", "curl", "cores", "edit",
 	"run", "calc", "clear", "gui", "reboot", "poweroff", "shutdown", "exit", "halt",
 }
 
@@ -100,6 +100,10 @@ func (s *Shell) dispatch(args []string, io *cmdIO) int {
 		return s.cmdIfconfig(io)
 	case "ping":
 		return s.cmdPing(rest, io)
+	case "nslookup":
+		return s.cmdNslookup(rest, io)
+	case "curl":
+		return s.cmdCurl(rest, io)
 	case "cores":
 		return s.cmdCores(rest, io)
 	case "edit":
@@ -134,7 +138,7 @@ func (s *Shell) dispatch(args []string, io *cmdIO) int {
 	default:
 		// Search $PATH (or explicit path) for an executable ELF or .gs script.
 		if target, ok := s.resolveExecutable(cmd); ok {
-			return s.runExecutable(target, io)
+			return s.runExecutable(target, args, io)
 		}
 		if io.isTTY() {
 			io.errPrintf("%sunknown command: %s%s (type 'help' for available commands)\n", ansiRed, cmd, ansiReset)
@@ -165,7 +169,7 @@ func (s *Shell) resolveExecutable(cmd string) (string, bool) {
 	return "", false
 }
 
-func (s *Shell) runExecutable(target string, io *cmdIO) int {
+func (s *Shell) runExecutable(target string, args []string, io *cmdIO) int {
 	data, err := vfs.ReadFile(target)
 	if err != nil {
 		io.errPrintf("%s: %s\n", target, err.Error())
@@ -173,7 +177,7 @@ func (s *Shell) runExecutable(target string, io *cmdIO) int {
 	}
 	// Check ELF magic: 0x7F 'E' 'L' 'F'
 	if len(data) >= 4 && data[0] == 0x7F && data[1] == 'E' && data[2] == 'L' && data[3] == 'F' {
-		code, err := user.ExecELF(data)
+		code, err := user.ExecELFArgs(target, data, args)
 		if err != nil {
 			io.errPrintf("exec: %s: %s\n", target, err.Error())
 			return 1
@@ -206,8 +210,10 @@ func (s *Shell) cmdHelp(io *cmdIO) int {
 	io.println("    meminfo / ps          Memory (PMM/heap/MMU) & scheduled tasks")
 	io.println("    env / export / unset  Inspect or modify environment variables")
 	io.println("    spawn [name] / demo   Spawn worker task or run IPC showcase")
-	io.println("    exec <bin>            Run an ELF64 binary in EL0 (or invoke via $PATH)")
+	io.println("    exec <bin> [args...]  Run an ELF64 binary in EL0 (or invoke via $PATH)")
 	io.println("    ifconfig / ping [ip]  Network interface stats & ICMP Echo")
+	io.println("    nslookup <host>       Resolve hostname to IPv4 via DNS (10.0.2.3)")
+	io.println("    curl [-i] <url>       Fetch HTTP URL to stdout (pipe/redirect friendly)")
 	io.println("    cores [bench]         Show SMP cores (or run 4-core prime bench)")
 	io.println("    sync / gui / clear    Flush disk cache, launch GUI, or clear screen")
 	io.println("    reboot / poweroff     Sync & reset or shut down VM via ARM PSCI")
@@ -1142,7 +1148,7 @@ func (s *Shell) cmdDemo(io *cmdIO) int {
 
 func (s *Shell) cmdExec(args []string, io *cmdIO) int {
 	if len(args) == 0 {
-		io.errPrintln("usage: exec </bin/hello | /bin/fib | /bin/fault>")
+		io.errPrintln("usage: exec </bin/hello | /bin/fib | /bin/fault> [args...]")
 		return 1
 	}
 	target := args[0]
@@ -1160,7 +1166,7 @@ func (s *Shell) cmdExec(args []string, io *cmdIO) int {
 		io.errPrintf("exec: %s: %s\n", target, err.Error())
 		return 1
 	}
-	code, err := user.ExecELF(elfData)
+	code, err := user.ExecELFArgs(target, elfData, args)
 	if err != nil {
 		io.errPrintf("exec: %s: %s\n", target, err.Error())
 		return 1
@@ -1225,6 +1231,61 @@ func (s *Shell) cmdPing(args []string, io *cmdIO) int {
 		return 0
 	}
 	return 1
+}
+
+func (s *Shell) cmdNslookup(args []string, io *cmdIO) int {
+	if len(args) != 1 {
+		io.errPrintln("usage: nslookup <hostname>")
+		return 1
+	}
+	host := args[0]
+	ip, err := net.ResolveDNS(host)
+	if err != nil {
+		io.errPrintf("nslookup: %s: %s\n", host, err.Error())
+		return 1
+	}
+	io.printf("Name:    %s\nAddress: %s\n", host, net.FormatIPv4(ip))
+	return 0
+}
+
+func (s *Shell) cmdCurl(args []string, io *cmdIO) int {
+	includeStatus := false
+	rawURL := ""
+	for _, a := range args {
+		if a == "-i" {
+			includeStatus = true
+		} else if len(a) > 0 && a[0] == '-' {
+			io.errPrintf("curl: unknown flag %s\n", a)
+			return 1
+		} else if rawURL == "" {
+			rawURL = a
+		} else {
+			io.errPrintln("usage: curl [-i] <http://host[:port]/path>")
+			return 1
+		}
+	}
+	if rawURL == "" {
+		io.errPrintln("usage: curl [-i] <http://host[:port]/path>")
+		return 1
+	}
+	status, body, err := net.HTTPGet(rawURL)
+	if err != nil {
+		io.errPrintf("curl: %s: %s\n", rawURL, err.Error())
+		return 1
+	}
+	if includeStatus {
+		io.printf("HTTP %d (%d bytes)\n", status, len(body))
+	}
+	if len(body) > 0 {
+		io.writeBytes(body)
+		if io.isTTY() && body[len(body)-1] != '\n' {
+			io.println("")
+		}
+	}
+	if status < 200 || status >= 400 {
+		return 1
+	}
+	return 0
 }
 
 func parseIPv4(s string) ([4]byte, bool) {
